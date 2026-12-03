@@ -7,7 +7,7 @@ def fmt_clock(seconds: float, *, tenths: bool = True) -> str:
     """Format *seconds* as ``MM:SS`` or ``MM:SS.t`` (or ``H:MM:SS``)."""
     if seconds < 0:
         return "-" + fmt_clock(-seconds, tenths=tenths)
-    total = float(seconds)
+    total = round(float(seconds), 1) if tenths else float(seconds)
     hours, rem = divmod(total, 3600)
     minutes, sec = divmod(rem, 60)
     if tenths:

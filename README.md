@@ -143,7 +143,7 @@ podclean file episode.mp3 --preview
 - the downloaded episode audio (`feed`, unless it was already cached)
 - the cleaned output audio, **only once it has been uploaded** with `--upload`; otherwise it is kept and PodClean says so
 
-Transcripts and the per-run artifact folder under `~/.podclean/runs/` are **kept** so you can inspect what Gemini returned. Folders older than `PODCLEAN_RETENTION_DAYS` (default 14) are pruned at the start of the next run.
+Transcripts in the per-run artifact folder under `~/.podclean/runs/` are **kept** so you can inspect what Gemini returned. Folders older than `PODCLEAN_RETENTION_DAYS` (default 14) are pruned at the start of the next run; a negative value disables pruning. Cache-dir audio and its sidecar transcript are still deleted after a full `feed` run so dynamic ad insertion cannot reuse a stale transcript.
 
 Your input file, earlier runs' output, and anything on S3 are never touched.
 
@@ -196,7 +196,7 @@ See [Configuration](#configuration) above for where these files are read from (`
 | `LLM_THINKING_LEVEL` | Gemini 3+ thinking level | `medium` |
 | `LLM_TEMPERATURE` | Sampling temperature (optional; omitted on Gemini 3+ unless set) | unset |
 | `PODCLEAN_RUNS_DIR` | Per-run artifact folder | `~/.podclean/runs` |
-| `PODCLEAN_RETENTION_DAYS` | How long to keep run artifacts | `14` |
+| `PODCLEAN_RETENTION_DAYS` | How long to keep run artifacts (negative disables pruning) | `14` |
 | `PODCLEAN_METRICS_PATH` | Append-only JSONL of per-run metrics | `~/.podclean/metrics.jsonl` |
 | `WHISPER_BACKEND` | `mlx` or `faster-whisper` | Darwin → `mlx`, else `faster-whisper` (or the installed backend) |
 | `WHISPER_MODEL` | Whisper model id (format depends on backend) | `mlx-community/whisper-large-v3-turbo` or `large-v3-turbo` |
@@ -222,7 +222,7 @@ Every `file` / `feed` run writes a folder under `~/.podclean/runs/<timestamp>_<s
 - `decisions.jsonl` — keep / repair / drop decisions
 - `metrics.json` — copied as one line onto `~/.podclean/metrics.jsonl`
 
-`--cleanup` does not delete this folder. Set `PODCLEAN_RETENTION_DAYS=0` to disable pruning (not recommended).
+`--cleanup` does not delete this folder. Set `PODCLEAN_RETENTION_DAYS` to a negative value to disable pruning (not recommended). `0` still prunes completed runs older than the one-hour in-progress grace period.
 
 The investigation behind the ID-based protocol is in [docs/boundary-quality-plan.md](docs/boundary-quality-plan.md).
 

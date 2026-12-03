@@ -295,13 +295,18 @@ def _write_run_metrics(
 
 
 def _cleanup_cache(audio_path: Path, cache_path: Path, cache_dir: Path) -> None:
-    """Delete cached *audio* after a run; keep the transcript JSON.
+    """Delete cached audio and its sidecar transcript after a run.
 
-    Transcripts are copied into the run-artifact folder and may also stay
-    next to the cache audio so a later run can skip Whisper.  Large audio
-    is still removed here (and by ``--cleanup`` for new downloads).
+    Dynamic ad insertion can change the file at the same enclosure URL, so
+    the cache sidecar must not outlive the audio.  The run-artifact folder
+    keeps an archival copy of the transcript.  Sidecars next to a local
+    ``file`` input (outside the cache dir) are left in place.
     """
-    del cache_path  # transcripts survive; run artifacts hold a copy
+    if cache_path.exists() and cache_path.parent.resolve() == cache_dir.resolve():
+        try:
+            cache_path.unlink()
+        except OSError:
+            pass
     if audio_path.exists() and audio_path.parent.resolve() == cache_dir.resolve():
         try:
             audio_path.unlink()
@@ -635,6 +640,9 @@ def feed(
         audio_path = fetcher.download_episode(episode)
         if not already_cached:
             artifacts.add_scratch(audio_path)
+            # Pair the cache sidecar with the download so --cleanup cannot
+            # leave a stale transcript next to a deleted DAI file.
+            artifacts.add_scratch(audio_path.with_suffix(".json"))
         console.print(f"Downloaded to: [dim]{audio_path}[/]")
 
         if output is None:

@@ -342,6 +342,78 @@ class VerifyPassTest(TestCase):
         self.assertIn("drop", actions)
         self.assertIn("repair", actions)
 
+    def _index(self, n: int = 8) -> tuple[TranscriptIndex, list]:
+        segments = [
+            TranscriptSegment(start=float(i * 5), end=float(i * 5 + 5), text=f"line {i}")
+            for i in range(1, n + 1)
+        ]
+        index = TranscriptIndex(segments)
+        proposed, _ = parse_detection_payload(
+            json.dumps(
+                {
+                    "ads": [
+                        {"first_id": 1, "last_id": 2, "confidence": 0.9, "reason": "A"},
+                        {"first_id": 3, "last_id": 4, "confidence": 0.9, "reason": "B"},
+                    ]
+                }
+            ),
+            index,
+        )
+        return index, proposed
+
+    def test_unmatched_explicit_ids_do_not_bind_the_next_region(self) -> None:
+        index, proposed = self._index()
+        raw = json.dumps(
+            {
+                "reviews": [
+                    {"first_id": 1, "last_id": 2, "action": "reject"},
+                    {"first_id": 1, "last_id": 2, "action": "reject"},
+                ]
+            }
+        )
+        kept, decisions = apply_verification(raw, proposed, index)
+        reasons = {r.reason for r in kept}
+        self.assertNotIn("A", reasons)
+        self.assertIn("B", reasons)
+        self.assertTrue(any("unmatched_review" in d.flags for d in decisions))
+
+    def test_all_rejects_returns_empty_list_not_failure(self) -> None:
+        index, proposed = self._index()
+        raw = json.dumps(
+            {
+                "reviews": [
+                    {"first_id": 1, "last_id": 2, "action": "reject"},
+                    {"first_id": 3, "last_id": 4, "action": "reject"},
+                ]
+            }
+        )
+        kept, decisions = apply_verification(raw, proposed, index)
+        self.assertIsNotNone(kept)
+        self.assertEqual(kept, [])
+        self.assertTrue(any("rejected" in d.flags for d in decisions))
+
+    def test_empty_reviews_still_applies_missed(self) -> None:
+        index, proposed = self._index()
+        raw = json.dumps(
+            {
+                "reviews": [],
+                "missed": [
+                    {
+                        "first_id": 8,
+                        "last_id": 8,
+                        "confidence": 0.8,
+                        "reason": "recovered",
+                    }
+                ],
+            }
+        )
+        kept, _ = apply_verification(raw, proposed, index)
+        self.assertIsNotNone(kept)
+        reasons = {r.reason for r in kept}
+        self.assertIn("A", reasons)
+        self.assertIn("B", reasons)
+        self.assertIn("recovered", reasons)
+
 
 class IdPipelineTest(TestCase):
     def setUp(self) -> None:

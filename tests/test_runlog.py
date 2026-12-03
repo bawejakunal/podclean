@@ -67,3 +67,53 @@ class RunLogTest(TestCase):
             self.assertEqual(removed, 1)
             self.assertFalse(old.exists())
             self.assertTrue(new.exists())
+
+    def test_create_reserves_unique_directory_on_collision(self) -> None:
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            from unittest.mock import patch
+
+            with patch("podclean.runlog.new_run_id", return_value="same"):
+                first = RunLog.create(root, "ep")
+                second = RunLog.create(root, "ep")
+            self.assertNotEqual(first.directory, second.directory)
+            self.assertTrue(first.directory.is_dir())
+            self.assertTrue(second.directory.is_dir())
+
+    def test_prune_skips_recent_dirs_even_when_retention_is_zero(self) -> None:
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            active = root / "active"
+            active.mkdir()
+            now = datetime(2026, 12, 3, tzinfo=timezone.utc)
+            __import__("os").utime(active, (now.timestamp(), now.timestamp()))
+            removed = prune_run_dirs(root, 0, now=now)
+            self.assertEqual(removed, 0)
+            self.assertTrue(active.exists())
+
+    def test_prune_skips_dirs_that_disappear(self) -> None:
+        with TemporaryDirectory() as raw:
+            root = Path(raw)
+            gone = root / "gone"
+            gone.mkdir()
+            now = datetime(2026, 12, 3, tzinfo=timezone.utc)
+            old = (now - timedelta(days=20)).timestamp()
+            __import__("os").utime(gone, (old, old))
+            real_is_dir = Path.is_dir
+            real_stat = Path.stat
+
+            def is_dir(self: Path) -> bool:
+                if self == gone:
+                    return True
+                return real_is_dir(self)
+
+            def stat(self: Path, *args: object, **kwargs: object):
+                if self == gone:
+                    raise FileNotFoundError
+                return real_stat(self, *args, **kwargs)
+
+            from unittest.mock import patch
+
+            with patch.object(Path, "is_dir", is_dir), patch.object(Path, "stat", stat):
+                removed = prune_run_dirs(root, 14, now=now)
+            self.assertEqual(removed, 0)

@@ -10,7 +10,7 @@ from unittest import TestCase
 from podclean import config as config_mod
 from podclean.config import Config
 from podclean.models import AdRegion
-from podclean.processor import AudioProcessor
+from podclean.processor import AudioProcessor, _merge_ad_regions
 
 try:
     from pydub import AudioSegment
@@ -115,3 +115,28 @@ class DuplicateTailTest(TestCase):
         self.assertLess(len(cleaned), original_ms - 500)
         self.assertGreater(len(cleaned), original_ms - 1600)
         self.assertEqual(result.ads_removed, 1)
+
+
+class MergeSlackTest(TestCase):
+    def test_buffer_is_adjacency_slack_not_endpoint_padding(self) -> None:
+        merged = _merge_ad_regions(
+            [AdRegion(start=1.0, end=2.0, confidence=0.9, reason="mid")],
+            buffer_seconds=0.5,
+            duration=10.0,
+        )
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0].start, 1.0)
+        self.assertEqual(merged[0].end, 2.0)
+
+    def test_nearby_regions_merge_without_expanding_outer_edges(self) -> None:
+        merged = _merge_ad_regions(
+            [
+                AdRegion(start=1.0, end=2.0, confidence=0.9, reason="a"),
+                AdRegion(start=2.3, end=3.0, confidence=0.9, reason="b"),
+            ],
+            buffer_seconds=0.5,
+            duration=10.0,
+        )
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0].start, 1.0)
+        self.assertEqual(merged[0].end, 3.0)

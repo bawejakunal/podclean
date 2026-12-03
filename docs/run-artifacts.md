@@ -26,12 +26,11 @@ Every `podclean file` / `podclean feed` invocation creates a folder:
 
 ## What survives `--cleanup`
 
-`--cleanup` still deletes large audio this run created (a new RSS download, and the cleaned output once it has been uploaded). It does **not** delete:
+`--cleanup` still deletes large audio this run created (a new RSS download, and the cleaned output once it has been uploaded). It does **not** delete this run folder.
 
-- this run folder
-- the sidecar / cache transcript JSON (so a later run can skip Whisper)
+After a full `feed` run, the cache-dir audio and its sidecar transcript are also deleted (`_cleanup_cache`) so a later download of the same enclosure URL cannot reuse a stale transcript from dynamic ad insertion. An archival copy of the transcript lives in this run folder. Sidecars next to a local `file` input (outside the cache dir) are left in place.
 
-Old run folders are pruned at the start of the next run when they are older than `PODCLEAN_RETENTION_DAYS` (default 14).
+Old run folders are pruned at the start of the next run when they are older than `PODCLEAN_RETENTION_DAYS` (default 14). A negative value disables pruning. Directories touched in the last hour are never pruned, so an in-progress run cannot be deleted by another invocation.
 
 ## Boundary protocol
 
@@ -54,7 +53,7 @@ Invalid regions (`start >= end`, out of range, NaN) are dropped with a warning a
 | `LLM_THINKING_LEVEL` / `--llm-thinking-level` | `medium` | Gemini 3+ thinking level |
 | `LLM_TEMPERATURE` / `--llm-temperature` | unset | Sent on Gemini 2.5; omitted on 3+ unless you set it |
 | `PODCLEAN_RUNS_DIR` | `~/.podclean/runs` | Artifact root |
-| `PODCLEAN_RETENTION_DAYS` | `14` | Age after which run folders are deleted |
+| `PODCLEAN_RETENTION_DAYS` | `14` | Age after which run folders are deleted (negative disables pruning) |
 | `PODCLEAN_METRICS_PATH` | `~/.podclean/metrics.jsonl` | Append-only metrics |
 
 After `uv tool install` / `uv tool upgrade podclean`, copy any new keys from `.env.example` into `~/.config/podclean/.env`. Existing `GEMINI_API_KEY` and Whisper settings keep working; no flag changes are required for daily `podclean feed … --upload --cleanup` routines.

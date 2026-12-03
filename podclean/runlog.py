@@ -56,7 +56,18 @@ class RunLog:
 
     @classmethod
     def create(cls, runs_dir: Path, slug: str = "") -> RunLog:
-        path = Path(runs_dir) / new_run_id(slug)
+        runs_dir = Path(runs_dir)
+        runs_dir.mkdir(parents=True, exist_ok=True)
+        run_id = new_run_id(slug)
+        path = runs_dir / run_id
+        suffix = 1
+        while True:
+            try:
+                path.mkdir()
+                break
+            except FileExistsError:
+                path = runs_dir / f"{run_id}_{suffix}"
+                suffix += 1
         log = cls(path)
         console.print(f"  Run artifacts: [dim]{path}[/]")
         return log
@@ -125,23 +136,39 @@ class RunLog:
         _write_json(self.directory / "metrics.json", record)
 
 
+# In-progress runs are skipped even when retention is 0, so a second
+# invocation cannot delete another process's artifact folder mid-write.
+_PRUNE_GRACE = timedelta(hours=1)
+
+
 def prune_run_dirs(
     runs_dir: Path,
     retention_days: int,
     *,
     now: datetime | None = None,
 ) -> int:
-    """Delete run directories older than *retention_days*.  Returns count removed."""
+    """Delete run directories older than *retention_days*.
+
+    A negative *retention_days* disables pruning.  Directories touched within
+    the last hour are left alone so an in-progress run is not removed.
+    Missing entries (another process already pruned them) are skipped.
+    """
     runs_dir = Path(runs_dir)
     if retention_days < 0 or not runs_dir.is_dir():
         return 0
     now = now or utc_now()
     cutoff = now - timedelta(days=retention_days)
+    grace_cutoff = now - _PRUNE_GRACE
     removed = 0
     for child in runs_dir.iterdir():
-        if not child.is_dir():
+        try:
+            if not child.is_dir():
+                continue
+            mtime = datetime.fromtimestamp(child.stat().st_mtime, tz=timezone.utc)
+        except FileNotFoundError:
             continue
-        mtime = datetime.fromtimestamp(child.stat().st_mtime, tz=timezone.utc)
+        if mtime >= grace_cutoff:
+            continue
         if mtime < cutoff:
             shutil.rmtree(child, ignore_errors=True)
             removed += 1

@@ -297,7 +297,7 @@ class GeminiClient:
                 response_schema=schema,
                 json_mode=json_mode,
             )
-            attempts = self.max_retries if not used_fallback else max(1, self.max_retries)
+            attempts = max(1, self.max_retries)
             for attempt in range(attempts):
                 try:
                     result = self._once(prompt, plan)

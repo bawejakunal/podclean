@@ -117,3 +117,22 @@ class FallbackClientTest(TestCase):
 
     def test_retryable_codes_are_429_and_503(self) -> None:
         self.assertEqual(RETRYABLE_CODES, {429, 503})
+
+    def test_max_retries_zero_still_makes_one_request(self) -> None:
+        ok = SimpleNamespace(
+            text='{"ads": []}',
+            model_version="gemini-3.5-flash",
+            usage_metadata=None,
+        )
+        inner = SimpleNamespace(models=_FakeModels([ok]))
+        client = GeminiClient(
+            "key",
+            model="gemini-3.5-flash",
+            fallback_model="",
+            max_retries=0,
+            retry_base_seconds=0,
+            inner=inner,
+        )
+        result = client.generate("prompt", call_name="t")
+        self.assertEqual(result.text, '{"ads": []}')
+        self.assertEqual(len(inner.models.calls), 1)

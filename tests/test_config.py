@@ -192,3 +192,15 @@ class LlmConfigTest(TestCase):
         self.assertEqual(cfg.llm_thinking_level, "high")
         self.assertEqual(cfg.llm_temperature, 0.2)
         self.assertEqual(cfg.retention_days, 7)
+
+    def test_invalid_temperature_is_reported_by_validate(self) -> None:
+        os.environ["LLM_TEMPERATURE"] = "medium"
+        cfg = Config(gemini_api_key="k")
+        errors = cfg.validate()
+        self.assertTrue(any("LLM_TEMPERATURE" in err for err in errors))
+
+    def test_negative_retention_is_allowed(self) -> None:
+        os.environ["PODCLEAN_RETENTION_DAYS"] = "-1"
+        cfg = Config(gemini_api_key="k")
+        self.assertEqual(cfg.retention_days, -1)
+        self.assertFalse(any("RETENTION" in err for err in cfg.validate()))

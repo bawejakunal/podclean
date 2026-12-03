@@ -487,7 +487,7 @@ class AdDetector:
         )
         verified, decisions = apply_verification(raw, regions, index)
         self._record_decisions(decisions)
-        if not verified:
+        if verified is None:
             console.print(
                 "[yellow]Verification returned nothing usable; "
                 "keeping pre-verify regions.[/]"
@@ -638,13 +638,17 @@ def apply_verification(
     raw_text: str,
     proposed: list[AdRegion],
     index: TranscriptIndex,
-) -> tuple[list[AdRegion], list[RegionDecision]]:
+) -> tuple[list[AdRegion] | None, list[RegionDecision]]:
     """Apply an accept/reject/adjust-by-ID verification payload.
+
+    Returns ``(None, decisions)`` when the payload is unusable so the caller
+    can keep the originals.  An empty list is a successful "reject all"
+    (or all-filtered) result and must not be treated as failure.
 
     If the model omits ``reviews`` and instead returns a detection-shaped
     ``ads`` list, those IDs replace the proposal (still no free-form times).
-    An empty/unusable payload yields ``([], [decision])`` so the caller
-    can keep the originals.
+    ``reviews: []`` with ``missed`` still keeps unreviewed proposals and
+    applies recovered regions.
     """
     payload = _load_json_payload(raw_text)
     decisions: list[RegionDecision] = []
@@ -658,12 +662,13 @@ def apply_verification(
                 flags=["json_parse_error"],
             )
         )
-        return [], decisions
+        return None, decisions
 
     reviews = payload.get("reviews") if isinstance(payload, dict) else None
     missed = payload.get("missed") if isinstance(payload, dict) else None
+    is_verify_shape = isinstance(payload, dict) and "reviews" in payload
 
-    if not reviews:
+    if not is_verify_shape:
         # Fallback: detection-shaped ID list
         ads = _ads_list(payload)
         if ads and all(
@@ -693,7 +698,12 @@ def apply_verification(
                 flags=["empty_reviews"],
             )
         )
-        return [], decisions
+        return None, decisions
+
+    if not isinstance(reviews, list):
+        reviews = []
+    if missed is not None and not isinstance(missed, list):
+        missed = []
 
     kept: list[AdRegion] = []
     used: set[int] = set()
@@ -907,7 +917,9 @@ def _match_proposed(
                 continue
             if region.first_id == first and region.last_id == last:
                 return region, i
-    # Fall back to review order: first unused proposal
+        # Explicit IDs that match nothing must not be applied to another region.
+        return None, -1
+    # Reviews without IDs may bind in order to the next unused proposal.
     for i, region in enumerate(proposed):
         if i not in used:
             return region, i

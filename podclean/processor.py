@@ -15,7 +15,7 @@ from rich.console import Console
 
 from podclean.config import Config, get_config
 from podclean.models import AdRegion, ProcessingResult
-from podclean.regions import merge_regions, sanitize_regions
+from podclean.regions import sanitize_regions
 from podclean.timing import fmt_duration
 
 console = Console()
@@ -47,26 +47,17 @@ def _merge_ad_regions(
     if not regions:
         return []
 
-    if buffer_seconds:
-        padded: list[AdRegion] = []
-        cap = duration if duration is not None else max(r.end for r in regions)
-        for region in regions:
-            padded.append(
-                AdRegion(
-                    start=max(0.0, region.start - buffer_seconds),
-                    end=min(cap, region.end + buffer_seconds)
-                    if duration is not None
-                    else region.end + buffer_seconds,
-                    confidence=region.confidence,
-                    reason=region.reason,
-                    transcript_excerpt=region.transcript_excerpt,
-                    first_id=region.first_id,
-                    last_id=region.last_id,
-                )
-            )
-        regions = padded
-
-    return merge_regions(regions)
+    # Buffer is adjacency slack for the merge, not extra endpoint padding.
+    # AdDetector already padded the regions it returns.
+    sorted_regions = sorted(regions, key=lambda r: (r.start, r.end))
+    merged: list[AdRegion] = [sorted_regions[0]]
+    for region in sorted_regions[1:]:
+        prev = merged[-1]
+        if region.start - buffer_seconds <= prev.end + buffer_seconds:
+            merged[-1] = prev.merge(region)
+        else:
+            merged.append(region)
+    return merged
 
 
 def _resolve_output_path(

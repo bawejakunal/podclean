@@ -245,8 +245,11 @@ class Config:
                 "Use 'mlx' or 'faster-whisper'."
             )
 
-        if self.retention_days < 0:
-            errors.append("PODCLEAN_RETENTION_DAYS must be >= 0.")
+        if getattr(self, "_llm_temperature_error", None):
+            errors.append(
+                f"Invalid LLM_TEMPERATURE={self._llm_temperature_error!r}. "
+                "Use a number between 0 and 2."
+            )
         if self.min_ad_seconds < 0:
             errors.append("MIN_AD_SECONDS must be >= 0.")
         if self.max_ad_seconds <= 0:
@@ -303,11 +306,12 @@ class Config:
         if thinking:
             self.llm_thinking_level = thinking
         temp_raw = os.getenv("LLM_TEMPERATURE")
+        self._llm_temperature_error: str | None = None
         if temp_raw is not None and temp_raw.strip() != "":
             try:
                 self.llm_temperature = float(temp_raw)
             except ValueError:
-                pass
+                self._llm_temperature_error = temp_raw
         min_ad = os.getenv("MIN_AD_SECONDS")
         if min_ad:
             self.min_ad_seconds = float(min_ad)

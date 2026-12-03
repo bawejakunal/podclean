@@ -7,7 +7,7 @@ from unittest import TestCase
 
 from podclean.models import AdRegion
 from podclean.regions import merge_regions, sanitize_regions
-from podclean.timing import fmt_duration
+from podclean.timing import fmt_clock, fmt_duration
 
 
 def _ad(start: float, end: float, reason: str = "ad", confidence: float = 0.9) -> AdRegion:
@@ -120,3 +120,9 @@ class FmtDurationTest(TestCase):
         text = fmt_duration(11 + 53 - 877)
         self.assertTrue(text.startswith("-"))
         self.assertNotEqual(text, "46m 27s")
+
+
+class FmtClockTest(TestCase):
+    def test_rounds_tenths_before_splitting(self) -> None:
+        self.assertEqual(fmt_clock(59.99), "01:00.0")
+        self.assertEqual(fmt_clock(3599.99), "1:00:00.0")

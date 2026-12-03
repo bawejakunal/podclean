@@ -285,7 +285,7 @@ class CleanupCliTest(TestCase):
 
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertFalse((self.cache / "abc123.mp3").exists())
-        self.assertTrue((self.cache / "abc123.json").exists())
+        self.assertFalse((self.cache / "abc123.json").exists())
 
     def test_feed_preview_cleanup_keeps_previously_cached_files(self) -> None:
         cached_audio = _write(self.cache / "abc123.mp3", b"from an earlier run")
@@ -306,3 +306,7 @@ class CleanupCliTest(TestCase):
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertFalse((self.output / "Ep_One_clean.mp3").exists())
         self.assertFalse((self.cache / "abc123.mp3").exists())
+        self.assertFalse((self.cache / "abc123.json").exists())
+        run_dirs = list((self.root / "runs").iterdir())
+        self.assertEqual(len(run_dirs), 1)
+        self.assertTrue((run_dirs[0] / "transcript.json").is_file())
