@@ -53,9 +53,7 @@ An inverted region must not clamp to EOF and then append the last ~1s. `tests/te
 
 ## Models
 
-Default detection model is `gemini-3.8-flash` (stable Flash, not flash-lite, not a preview or `*-latest` alias). Fallback after 429/503 retries is `gemini-3.6-flash`. Default thinking level is `medium`, which `gemini-3.8-flash` accepts (`low`, `medium`, `high` only; `minimal` is moved to `low` and `xhigh` to `high`). On Gemini 3 and 4, including `gemini-4-hydrogen`, send `thinking_level` and JSON schema, and omit temperature unless the user set one. Gemini 2.5 does not get `thinking_level`.
-
-`LLM_MODEL=gemini-4-hydrogen` is supported for an A/B and is not the default. Hydrogen accepts `low`, `medium`, `high`, and `xhigh` (its own default is `high`; we still send `medium` unless overridden) and the same JSON schema. Gemini 4 has no Flash model.
+Default detection and verify model is `gemini-4-hydrogen` (stable, not a preview or `*-latest` alias). Google recommends it for new projects. Gemini 4 has no Flash model. Fallback after 429/503 retries is `gemini-3.8-flash`. Default thinking level is `medium`, which Hydrogen accepts (`low`, `medium`, `high`, `xhigh`). Hydrogen's own default is `high`; we still send `medium` unless overridden. `minimal` is moved to `low`. On the 3.8 fallback, `xhigh` is moved to `high`. Send `thinking_level` and JSON schema, and omit temperature unless the user set one. Gemini 2.5 does not get `thinking_level`.
 
 `google-genai` must stay at `>=1.40` (that is what exposes `thinking_level`). Log `model_version` and token usage. `gemini-2.5-flash` auto-routes to `gemini-3.5-flash-lite`; do not use it.
 

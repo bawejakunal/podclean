@@ -43,7 +43,7 @@ CLEANUP_HELP = (
 
 LLM_MODEL_HELP = (
     "Gemini model id for ad detection and verify (or set LLM_MODEL). "
-    "Default: gemini-3.8-flash. gemini-4-hydrogen is supported for A/B."
+    "Default: gemini-4-hydrogen."
 )
 
 
@@ -423,7 +423,7 @@ def cli() -> None:
     "--llm-fallback-model",
     type=str,
     default=None,
-    help="Gemini model after 429/503 retries (or LLM_FALLBACK_MODEL). Default: gemini-3.6-flash.",
+    help="Gemini model after 429/503 retries (or LLM_FALLBACK_MODEL). Default: gemini-3.8-flash.",
 )
 @click.option(
     "--llm-temperature",
@@ -437,8 +437,8 @@ def cli() -> None:
     default=None,
     help=(
         "Thinking level (or LLM_THINKING_LEVEL). Default medium. "
-        "gemini-3.8-flash: low, medium, high. "
-        "gemini-4-hydrogen also accepts xhigh."
+        "gemini-4-hydrogen: low, medium, high, xhigh. "
+        "Fallback gemini-3.8-flash accepts low, medium, high."
     ),
 )
 @click.option("--upload", is_flag=True, help="Upload cleaned audio to AWS S3")
@@ -560,7 +560,7 @@ def file(
     "--llm-fallback-model",
     type=str,
     default=None,
-    help="Gemini model after 429/503 retries (or LLM_FALLBACK_MODEL). Default: gemini-3.6-flash.",
+    help="Gemini model after 429/503 retries (or LLM_FALLBACK_MODEL). Default: gemini-3.8-flash.",
 )
 @click.option(
     "--llm-temperature",
@@ -574,8 +574,8 @@ def file(
     default=None,
     help=(
         "Thinking level (or LLM_THINKING_LEVEL). Default medium. "
-        "gemini-3.8-flash: low, medium, high. "
-        "gemini-4-hydrogen also accepts xhigh."
+        "gemini-4-hydrogen: low, medium, high, xhigh. "
+        "Fallback gemini-3.8-flash accepts low, medium, high."
     ),
 )
 @click.option("--upload", is_flag=True, help="Upload cleaned audio to AWS S3")

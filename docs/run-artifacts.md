@@ -48,9 +48,9 @@ Invalid regions (`start >= end`, out of range, NaN) are dropped with a warning a
 
 | Variable / flag | Default | Purpose |
 |-----------------|---------|---------|
-| `LLM_MODEL` / `--llm-model` | `gemini-3.8-flash` | Detection and verify model (stable Flash, **not** flash-lite) |
-| `LLM_FALLBACK_MODEL` / `--llm-fallback-model` | `gemini-3.6-flash` | Used after 429/503 retries |
-| `LLM_THINKING_LEVEL` / `--llm-thinking-level` | `medium` | `low`/`medium`/`high` on 3.8 Flash; Hydrogen also accepts `xhigh` |
+| `LLM_MODEL` / `--llm-model` | `gemini-4-hydrogen` | Detection and verify model |
+| `LLM_FALLBACK_MODEL` / `--llm-fallback-model` | `gemini-3.8-flash` | Used after 429/503 retries |
+| `LLM_THINKING_LEVEL` / `--llm-thinking-level` | `medium` | Valid on Hydrogen (`low`/`medium`/`high`/`xhigh`) and on 3.8 Flash (`low`/`medium`/`high`) |
 | `LLM_TEMPERATURE` / `--llm-temperature` | unset | Omitted on Gemini 3 and 4 (including Hydrogen) unless you set it; sent on Gemini 2.5 |
 | `PODCLEAN_RUNS_DIR` | `~/.podclean/runs` | Artifact root |
 | `PODCLEAN_RETENTION_DAYS` | `14` | Age after which run folders are deleted (negative disables pruning) |

@@ -20,15 +20,14 @@ except ImportError:  # pragma: no cover - dependency declared in pyproject
 
 console = Console()
 
-# Newest stable Gemini Flash that is not flash-lite and does not auto-route.
+# Google recommends Gemini 4 Hydrogen for new projects. Gemini 4 has no Flash
+# model. Stable id, not a preview and not a *-latest alias.
 # Source (3 Dec 2026): https://ai.google.dev/gemini-api/docs/models
-# and https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash
-# gemini-3.5-flash routes to gemini-3.6-flash; gemini-3.7-flash routes here.
-# Do not use preview or *-latest aliases.
-DEFAULT_LLM_MODEL = "gemini-3.8-flash"
-# Previous stable Flash that is still served as itself (not auto-routed).
-# https://ai.google.dev/gemini-api/docs/deprecations
-DEFAULT_LLM_FALLBACK_MODEL = "gemini-3.6-flash"
+# and https://ai.google.dev/gemini-api/docs/models/gemini-4-hydrogen
+DEFAULT_LLM_MODEL = "gemini-4-hydrogen"
+# Newest stable Flash that is still served as itself (not auto-routed).
+# https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash
+DEFAULT_LLM_FALLBACK_MODEL = "gemini-3.8-flash"
 DEFAULT_THINKING_LEVEL = "medium"
 
 # Least to most thinking. Per-model sets are from

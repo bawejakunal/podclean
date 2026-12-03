@@ -19,9 +19,9 @@ from podclean.gemini import (
 
 
 class ModelFamilyTest(TestCase):
-    def test_default_model_is_gemini_38_flash_not_lite(self) -> None:
-        self.assertEqual(DEFAULT_LLM_MODEL, "gemini-3.8-flash")
-        self.assertEqual(DEFAULT_LLM_FALLBACK_MODEL, "gemini-3.6-flash")
+    def test_default_model_is_gemini_4_hydrogen(self) -> None:
+        self.assertEqual(DEFAULT_LLM_MODEL, "gemini-4-hydrogen")
+        self.assertEqual(DEFAULT_LLM_FALLBACK_MODEL, "gemini-3.8-flash")
         self.assertNotIn("lite", DEFAULT_LLM_MODEL)
         self.assertNotIn("preview", DEFAULT_LLM_MODEL)
         self.assertNotIn("latest", DEFAULT_LLM_MODEL)
@@ -120,7 +120,7 @@ class FallbackClientTest(TestCase):
     def test_falls_back_after_retryable_errors(self) -> None:
         ok = SimpleNamespace(
             text='{"ads": []}',
-            model_version="gemini-3.6-flash-actual",
+            model_version="gemini-3.8-flash-actual",
             usage_metadata=SimpleNamespace(
                 prompt_token_count=10,
                 candidates_token_count=4,
@@ -139,8 +139,8 @@ class FallbackClientTest(TestCase):
         )
         client = GeminiClient(
             "key",
-            model="gemini-3.8-flash",
-            fallback_model="gemini-3.6-flash",
+            model="gemini-4-hydrogen",
+            fallback_model="gemini-3.8-flash",
             max_retries=3,
             retry_base_seconds=0,
             inner=inner,
@@ -148,11 +148,11 @@ class FallbackClientTest(TestCase):
         result = client.generate("prompt", schema=DETECTION_RESPONSE_SCHEMA, call_name="t")
         self.assertIsInstance(result, GeminiResult)
         self.assertTrue(result.used_fallback)
-        self.assertEqual(result.model, "gemini-3.6-flash")
-        self.assertEqual(result.model_version, "gemini-3.6-flash-actual")
+        self.assertEqual(result.model, "gemini-3.8-flash")
+        self.assertEqual(result.model_version, "gemini-3.8-flash-actual")
         self.assertEqual(result.usage["prompt_token_count"], 10)
         self.assertEqual(len(inner.models.calls), 4)
-        self.assertEqual(inner.models.calls[-1]["model"], "gemini-3.6-flash")
+        self.assertEqual(inner.models.calls[-1]["model"], "gemini-3.8-flash")
 
     def test_retryable_codes_are_429_and_503(self) -> None:
         self.assertEqual(RETRYABLE_CODES, {429, 503})
