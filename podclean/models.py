@@ -79,6 +79,8 @@ class AdRegion:
     confidence: float  # 0.0–1.0
     reason: str  # e.g. "Sponsor read for BetterHelp"
     transcript_excerpt: str = ""
+    first_id: int | None = None  # inclusive transcript line ID
+    last_id: int | None = None  # inclusive transcript line ID
 
     @property
     def duration(self) -> float:
@@ -90,18 +92,49 @@ class AdRegion:
 
     def merge(self, other: AdRegion) -> AdRegion:
         """Merge two overlapping regions into one."""
+        first_ids = [i for i in (self.first_id, other.first_id) if i is not None]
+        last_ids = [i for i in (self.last_id, other.last_id) if i is not None]
         return AdRegion(
             start=min(self.start, other.start),
             end=max(self.end, other.end),
             confidence=max(self.confidence, other.confidence),
             reason=f"{self.reason}; {other.reason}",
             transcript_excerpt=self.transcript_excerpt or other.transcript_excerpt,
+            first_id=min(first_ids) if first_ids else None,
+            last_id=max(last_ids) if last_ids else None,
+        )
+
+    def to_dict(self) -> dict:
+        return {
+            "start": self.start,
+            "end": self.end,
+            "confidence": self.confidence,
+            "reason": self.reason,
+            "transcript_excerpt": self.transcript_excerpt,
+            "first_id": self.first_id,
+            "last_id": self.last_id,
+            "duration": self.duration,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> AdRegion:
+        return cls(
+            start=float(data["start"]),
+            end=float(data["end"]),
+            confidence=float(data.get("confidence", 0.8)),
+            reason=str(data.get("reason", "Detected ad")),
+            transcript_excerpt=str(data.get("transcript_excerpt", "")),
+            first_id=data.get("first_id"),
+            last_id=data.get("last_id"),
         )
 
     def __repr__(self) -> str:
+        ids = ""
+        if self.first_id is not None and self.last_id is not None:
+            ids = f", #{self.first_id}–#{self.last_id}"
         return (
             f"Ad({self.start:.1f}s–{self.end:.1f}s, "
-            f"{self.duration:.0f}s, {self.confidence:.0%}, {self.reason!r})"
+            f"{self.duration:.0f}s, {self.confidence:.0%}{ids}, {self.reason!r})"
         )
 
 

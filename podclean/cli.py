@@ -23,6 +23,7 @@ from podclean.fetcher import PodcastFetcher
 from podclean.models import AdRegion, ProcessingResult, TranscriptSegment
 from podclean.notifier import send_notification
 from podclean.processor import AudioProcessor
+from podclean.runlog import RunLog, prune_run_dirs, utc_now
 from podclean.transcriber import Transcriber
 from podclean.uploader import upload_to_s3
 
@@ -36,8 +37,13 @@ WHISPER_MODEL_HELP = (
 )
 
 CLEANUP_HELP = (
-    "Delete files this run created (download, transcript, and the cleaned "
-    "output once uploaded)"
+    "Delete large audio this run created (the download, and the cleaned "
+    "output once uploaded). Transcripts and ~/.podclean/runs artifacts are kept."
+)
+
+LLM_MODEL_HELP = (
+    "Gemini model id for ad detection (or set LLM_MODEL). "
+    "Default: gemini-3.5-flash."
 )
 
 
@@ -113,12 +119,18 @@ def _run_pipeline(
     preview: bool,
     config: Config,
     artifacts: RunArtifacts | None = None,
+    run_log: RunLog | None = None,
+    episode_title: str | None = None,
 ) -> ProcessingResult | None:
     """Run the full ad detection and removal pipeline.
 
     Files this run creates are recorded in *artifacts* when it is given.
+    Transcripts are copied into *run_log* and are not deleted by ``--cleanup``.
     """
     cache_path = audio_path.with_suffix(".json")
+    t_transcribe = 0.0
+    t_detect = 0.0
+    result: ProcessingResult | None = None
 
     try:
         # --- Step 1: Transcribe ---
@@ -143,12 +155,12 @@ def _run_pipeline(
         else:
             transcriber = Transcriber(model_size=model)
             segments = transcriber.transcribe(audio_path)
-            if artifacts is not None:
-                artifacts.add_scratch(cache_path)
             with open(cache_path, "w", encoding="utf-8") as f:
                 json.dump([s.to_dict() for s in segments], f)
 
         t_transcribe = time.time() - t0
+        if run_log is not None:
+            run_log.save_transcript(segments)
 
         total_words = sum(len(s.words) for s in segments)
         console.print(
@@ -165,13 +177,25 @@ def _run_pipeline(
         console.print()
 
         t0 = time.time()
-        detector = AdDetector()
+        detector = AdDetector(config=config, run_log=run_log)
         ad_regions = detector.detect_ads(segments)
         t_detect = time.time() - t0
 
         console.print(
             f"  ✓ Found [yellow]{len(ad_regions)}[/] ad segments "
             f"in [cyan]{t_detect:.1f}s[/]"
+        )
+
+        _write_run_metrics(
+            config,
+            run_log,
+            audio_path=audio_path,
+            episode_title=episode_title,
+            segments=segments,
+            ad_regions=ad_regions,
+            t_transcribe=t_transcribe,
+            t_detect=t_detect,
+            preview=preview,
         )
 
         if not ad_regions:
@@ -209,6 +233,13 @@ def _run_pipeline(
             console.print(f"  ✓ Audio processed in [cyan]{t_process:.1f}s[/]")
 
         _print_result(result)
+        if run_log is not None and result is not None:
+            run_log.update_meta(
+                output_path=result.output_path,
+                original_duration=result.original_duration,
+                cleaned_duration=result.cleaned_duration,
+                ads_removed=result.ads_removed,
+            )
 
     except Exception:
         _cleanup_cache(audio_path, cache_path, config.cache_dir)
@@ -216,22 +247,97 @@ def _run_pipeline(
 
     if not preview:
         _cleanup_cache(audio_path, cache_path, config.cache_dir)
-        
+
     return result
 
 
+def _write_run_metrics(
+    config: Config,
+    run_log: RunLog | None,
+    *,
+    audio_path: Path,
+    episode_title: str | None,
+    segments: list[TranscriptSegment],
+    ad_regions: list[AdRegion],
+    t_transcribe: float,
+    t_detect: float,
+    preview: bool,
+) -> None:
+    if run_log is None:
+        return
+    invalid = 0
+    for region in ad_regions:
+        if region.duration <= 0:
+            invalid += 1
+    record = {
+        "ts": utc_now().isoformat(),
+        "run_id": run_log.directory.name,
+        "episode_title": episode_title or audio_path.stem,
+        "audio_path": str(audio_path),
+        "model": config.llm_model,
+        "fallback_model": config.llm_fallback_model,
+        "thinking_level": config.llm_thinking_level,
+        "temperature": config.llm_temperature,
+        "model_version": run_log.meta.get("last_model_version"),
+        "whisper_backend": config.whisper_backend,
+        "whisper_model": config.whisper_model,
+        "segment_count": len(segments),
+        "region_count": len(ad_regions),
+        "invalid_count": invalid,
+        "ad_seconds": round(sum(r.duration for r in ad_regions), 3),
+        "regions": [r.to_dict() for r in ad_regions],
+        "transcribe_s": round(t_transcribe, 3),
+        "detect_s": round(t_detect, 3),
+        "tokens": run_log.meta.get("last_usage") or {},
+        "preview": preview,
+    }
+    run_log.append_metrics(config.metrics_path, record)
+
+
 def _cleanup_cache(audio_path: Path, cache_path: Path, cache_dir: Path) -> None:
-    """Delete audio and transcript from the cache directory if present."""
-    if cache_path.exists() and cache_path.parent.resolve() == cache_dir.resolve():
-        try:
-            cache_path.unlink()
-        except OSError:
-            pass
+    """Delete cached *audio* after a run; keep the transcript JSON.
+
+    Transcripts are copied into the run-artifact folder and may also stay
+    next to the cache audio so a later run can skip Whisper.  Large audio
+    is still removed here (and by ``--cleanup`` for new downloads).
+    """
+    del cache_path  # transcripts survive; run artifacts hold a copy
     if audio_path.exists() and audio_path.parent.resolve() == cache_dir.resolve():
         try:
             audio_path.unlink()
         except OSError:
             pass
+
+
+def _start_run_log(config: Config, slug: str) -> RunLog:
+    prune_run_dirs(config.runs_dir, config.retention_days)
+    log = RunLog.create(config.runs_dir, slug)
+    log.update_meta(
+        llm_model=config.llm_model,
+        llm_fallback_model=config.llm_fallback_model,
+        llm_thinking_level=config.llm_thinking_level,
+        whisper_backend=config.whisper_backend,
+        whisper_model=config.whisper_model,
+    )
+    return log
+
+
+def _llm_overrides(
+    llm_model: str | None,
+    llm_fallback_model: str | None,
+    llm_temperature: float | None,
+    llm_thinking_level: str | None,
+) -> dict:
+    overrides: dict = {}
+    if llm_model:
+        overrides["llm_model"] = llm_model
+    if llm_fallback_model is not None:
+        overrides["llm_fallback_model"] = llm_fallback_model
+    if llm_temperature is not None:
+        overrides["llm_temperature"] = llm_temperature
+    if llm_thinking_level:
+        overrides["llm_thinking_level"] = llm_thinking_level
+    return overrides
 
 
 def _run_cleanup(artifacts: RunArtifacts) -> CleanupSummary:
@@ -302,6 +408,30 @@ def cli() -> None:
 @click.option(
     "--api-key", type=str, default=None, help="Gemini API key (or set GEMINI_API_KEY)"
 )
+@click.option(
+    "--llm-model",
+    type=str,
+    default=None,
+    help=LLM_MODEL_HELP,
+)
+@click.option(
+    "--llm-fallback-model",
+    type=str,
+    default=None,
+    help="Gemini model to try after 429/503 retries (or set LLM_FALLBACK_MODEL)",
+)
+@click.option(
+    "--llm-temperature",
+    type=float,
+    default=None,
+    help="Sampling temperature (Gemini 2.5; omitted by default on Gemini 3+)",
+)
+@click.option(
+    "--llm-thinking-level",
+    type=str,
+    default=None,
+    help="Gemini 3+ thinking level: minimal, low, medium, high, xhigh (or LLM_THINKING_LEVEL)",
+)
 @click.option("--upload", is_flag=True, help="Upload cleaned audio to AWS S3")
 @click.option("--notify", is_flag=True, help="Send email notification with the download link")
 @click.option("--cleanup", is_flag=True, help=CLEANUP_HELP)
@@ -311,6 +441,10 @@ def file(
     model: str | None,
     preview: bool,
     api_key: str | None,
+    llm_model: str | None,
+    llm_fallback_model: str | None,
+    llm_temperature: float | None,
+    llm_thinking_level: str | None,
     upload: bool,
     notify: bool,
     cleanup: bool,
@@ -327,6 +461,11 @@ def file(
         overrides["gemini_api_key"] = api_key
     if model:
         overrides["whisper_model"] = model
+    overrides.update(
+        _llm_overrides(
+            llm_model, llm_fallback_model, llm_temperature, llm_thinking_level
+        )
+    )
     config = get_config(**overrides)
 
     # Validate config
@@ -338,8 +477,18 @@ def file(
 
     console.print(f"Processing: [bold]{audio_file.name}[/]")
     artifacts = RunArtifacts()
+    run_log = _start_run_log(config, audio_file.stem)
     with _cleanup_after(cleanup, artifacts):
-        result = _run_pipeline(audio_file, output, model, preview, config, artifacts)
+        result = _run_pipeline(
+            audio_file,
+            output,
+            model,
+            preview,
+            config,
+            artifacts,
+            run_log=run_log,
+            episode_title=audio_file.stem,
+        )
 
         if result and not preview:
             rss_url = None
@@ -392,6 +541,30 @@ def file(
 @click.option(
     "--api-key", type=str, default=None, help="Gemini API key (or set GEMINI_API_KEY)"
 )
+@click.option(
+    "--llm-model",
+    type=str,
+    default=None,
+    help=LLM_MODEL_HELP,
+)
+@click.option(
+    "--llm-fallback-model",
+    type=str,
+    default=None,
+    help="Gemini model to try after 429/503 retries (or set LLM_FALLBACK_MODEL)",
+)
+@click.option(
+    "--llm-temperature",
+    type=float,
+    default=None,
+    help="Sampling temperature (Gemini 2.5; omitted by default on Gemini 3+)",
+)
+@click.option(
+    "--llm-thinking-level",
+    type=str,
+    default=None,
+    help="Gemini 3+ thinking level: minimal, low, medium, high, xhigh (or LLM_THINKING_LEVEL)",
+)
 @click.option("--upload", is_flag=True, help="Upload cleaned audio to AWS S3")
 @click.option("--notify", is_flag=True, help="Send email notification with the download link")
 @click.option("--cleanup", is_flag=True, help=CLEANUP_HELP)
@@ -402,6 +575,10 @@ def feed(
     episode_num: int,
     preview: bool,
     api_key: str | None,
+    llm_model: str | None,
+    llm_fallback_model: str | None,
+    llm_temperature: float | None,
+    llm_thinking_level: str | None,
     upload: bool,
     notify: bool,
     cleanup: bool,
@@ -418,6 +595,11 @@ def feed(
         overrides["gemini_api_key"] = api_key
     if model:
         overrides["whisper_model"] = model
+    overrides.update(
+        _llm_overrides(
+            llm_model, llm_fallback_model, llm_temperature, llm_thinking_level
+        )
+    )
     config = get_config(**overrides)
 
     # Validate config
@@ -447,6 +629,7 @@ def feed(
     console.print(f"Published: [dim]{episode.published}[/]")
 
     artifacts = RunArtifacts()
+    run_log = _start_run_log(config, episode.title)
     with _cleanup_after(cleanup, artifacts):
         already_cached = fetcher.find_cached(episode) is not None
         audio_path = fetcher.download_episode(episode)
@@ -459,7 +642,16 @@ def feed(
             safe_title = re.sub(r"[^\w\s-]", "", episode.title).strip().replace(" ", "_")
             output = str(config.output_dir / f"{safe_title}_clean.{config.output_format}")
 
-        result = _run_pipeline(audio_path, output, model, preview, config, artifacts)
+        result = _run_pipeline(
+            audio_path,
+            output,
+            model,
+            preview,
+            config,
+            artifacts,
+            run_log=run_log,
+            episode_title=episode.title,
+        )
 
         if result and not preview:
             rss_url = None

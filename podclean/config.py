@@ -10,6 +10,12 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from podclean.formats import OUTPUT_FORMATS
+from podclean.gemini import (
+    DEFAULT_LLM_FALLBACK_MODEL,
+    DEFAULT_LLM_MODEL,
+    DEFAULT_THINKING_LEVEL,
+    normalize_thinking_level,
+)
 from podclean.whisper_backend import (
     BackendName,
     WhisperSettings,
@@ -136,11 +142,17 @@ class Config:
 
     # --- Ad Detection ---
     llm_provider: str = "gemini"  # gemini, ollama, openai
-    llm_model: str = "gemini-2.5-flash"
+    llm_model: str = DEFAULT_LLM_MODEL
+    llm_fallback_model: str = DEFAULT_LLM_FALLBACK_MODEL
+    # None means "unspecified": Gemini 2.5 gets temperature 0; Gemini 3+ omits it.
+    llm_temperature: float | None = None
+    llm_thinking_level: str = DEFAULT_THINKING_LEVEL
     detection_confidence_threshold: float = 0.6
     chunk_duration_minutes: int = 15
     chunk_overlap_minutes: int = 1
     verification_pass: bool = True
+    min_ad_seconds: float = 10.0
+    max_ad_seconds: float = 300.0
 
     # --- Audio Processing ---
     output_format: str = "mp3"
@@ -160,23 +172,39 @@ class Config:
     resend_from_email: str = ""
     email_recipient: str = ""
 
-    # --- Paths ---
+    # --- Paths / retention ---
     cache_dir: Path = field(default_factory=lambda: Path.home() / ".podclean" / "cache")
     output_dir: Path = field(default_factory=lambda: Path.cwd() / "output")
     models_dir: Path = field(
         default_factory=lambda: Path.home() / ".podclean" / "models"
     )
+    runs_dir: Path = field(default_factory=lambda: Path.home() / ".podclean" / "runs")
+    metrics_path: Path = field(
+        default_factory=lambda: Path.home() / ".podclean" / "metrics.jsonl"
+    )
+    retention_days: int = 14
 
     def __post_init__(self) -> None:
         # Load from environment variables (override defaults)
         self.gemini_api_key = os.getenv("GEMINI_API_KEY", self.gemini_api_key)
         self._apply_whisper_settings()
+        self._apply_llm_settings()
         self.output_format = os.getenv("OUTPUT_FORMAT", self.output_format)
         self.output_bitrate = os.getenv("OUTPUT_BITRATE", self.output_bitrate)
 
         crossfade_env = os.getenv("CROSSFADE_MS")
         if crossfade_env:
             self.crossfade_ms = int(crossfade_env)
+
+        runs_dir_env = (os.getenv("PODCLEAN_RUNS_DIR") or "").strip()
+        if runs_dir_env:
+            self.runs_dir = Path(runs_dir_env).expanduser()
+        metrics_env = (os.getenv("PODCLEAN_METRICS_PATH") or "").strip()
+        if metrics_env:
+            self.metrics_path = Path(metrics_env).expanduser()
+        retention_env = os.getenv("PODCLEAN_RETENTION_DAYS")
+        if retention_env:
+            self.retention_days = int(retention_env)
 
         self.aws_access_key_id = os.getenv("AWS_ACCESS_KEY_ID", self.aws_access_key_id)
         self.aws_secret_access_key = os.getenv("AWS_SECRET_ACCESS_KEY", self.aws_secret_access_key)
@@ -191,6 +219,7 @@ class Config:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.models_dir.mkdir(parents=True, exist_ok=True)
+        self.runs_dir.mkdir(parents=True, exist_ok=True)
 
     def validate(self) -> list[str]:
         """Return a list of configuration errors (empty = valid)."""
@@ -215,6 +244,21 @@ class Config:
                 f"Invalid WHISPER_BACKEND={raw_backend!r}. "
                 "Use 'mlx' or 'faster-whisper'."
             )
+
+        if self.retention_days < 0:
+            errors.append("PODCLEAN_RETENTION_DAYS must be >= 0.")
+        if self.min_ad_seconds < 0:
+            errors.append("MIN_AD_SECONDS must be >= 0.")
+        if self.max_ad_seconds <= 0:
+            errors.append("MAX_AD_SECONDS must be > 0.")
+        if self.min_ad_seconds > self.max_ad_seconds:
+            errors.append("MIN_AD_SECONDS cannot exceed MAX_AD_SECONDS.")
+        try:
+            normalize_thinking_level(self.llm_thinking_level)
+        except ValueError as exc:
+            errors.append(str(exc))
+        if self.llm_temperature is not None and not (0.0 <= self.llm_temperature <= 2.0):
+            errors.append("LLM_TEMPERATURE must be between 0 and 2.")
         return errors
 
     def _apply_whisper_settings(self) -> None:
@@ -246,6 +290,30 @@ class Config:
         self.whisper_model = settings.model
         self.whisper_device = settings.device
         self.whisper_compute_type = settings.compute_type
+
+    def _apply_llm_settings(self) -> None:
+        """Fill LLM model / thinking / temperature from the environment."""
+        model = (os.getenv("LLM_MODEL") or "").strip()
+        if model:
+            self.llm_model = model
+        fallback = os.getenv("LLM_FALLBACK_MODEL")
+        if fallback is not None:
+            self.llm_fallback_model = fallback.strip()
+        thinking = (os.getenv("LLM_THINKING_LEVEL") or "").strip()
+        if thinking:
+            self.llm_thinking_level = thinking
+        temp_raw = os.getenv("LLM_TEMPERATURE")
+        if temp_raw is not None and temp_raw.strip() != "":
+            try:
+                self.llm_temperature = float(temp_raw)
+            except ValueError:
+                pass
+        min_ad = os.getenv("MIN_AD_SECONDS")
+        if min_ad:
+            self.min_ad_seconds = float(min_ad)
+        max_ad = os.getenv("MAX_AD_SECONDS")
+        if max_ad:
+            self.max_ad_seconds = float(max_ad)
 
     def whisper_settings_for(self, backend: BackendName) -> WhisperSettings:
         """Return the model/device/compute to use when running *backend*.

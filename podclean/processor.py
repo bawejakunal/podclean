@@ -13,56 +13,60 @@ from pathlib import Path
 from pydub import AudioSegment
 from rich.console import Console
 
-from podclean.config import get_config
+from podclean.config import Config, get_config
 from podclean.models import AdRegion, ProcessingResult
+from podclean.regions import merge_regions, sanitize_regions
+from podclean.timing import fmt_duration
 
 console = Console()
 
 
 def _fmt_time(seconds: float) -> str:
     """Format *seconds* as a human-readable ``Xm YYs`` / ``Xh YYm ZZs`` string."""
-    m, s = divmod(int(seconds), 60)
-    h, m = divmod(m, 60)
-    if h > 0:
-        return f"{h}h {m:02d}m {s:02d}s"
-    return f"{m}m {s:02d}s"
+    return fmt_duration(seconds)
 
 
 def _merge_ad_regions(
     regions: list[AdRegion],
     buffer_seconds: float = 0.0,
+    duration: float | None = None,
 ) -> list[AdRegion]:
     """Sort ad regions by start time and merge any that overlap or are adjacent.
 
-    Parameters
-    ----------
-    regions:
-        Raw detected ad regions (may overlap or be unsorted).
-    buffer_seconds:
-        Extra padding (in seconds) added around each ad region before the
-        overlap check.  A buffer of 0.5 s means two regions that are within
-        1 s of each other will be merged.
-
-    Returns
-    -------
-    list[AdRegion]
-        A sorted, non-overlapping list of merged ad regions.
+    Invalid regions (inverted, out of range, NaN) are dropped with a warning
+    before the merge so they cannot duplicate the tail of the episode.
     """
+    if duration is not None:
+        regions, _ = sanitize_regions(
+            regions,
+            duration,
+            stage="processor",
+            min_seconds=None,
+            max_seconds=None,
+        )
     if not regions:
         return []
 
-    sorted_regions = sorted(regions, key=lambda r: r.start)
-    merged: list[AdRegion] = [sorted_regions[0]]
+    if buffer_seconds:
+        padded: list[AdRegion] = []
+        cap = duration if duration is not None else max(r.end for r in regions)
+        for region in regions:
+            padded.append(
+                AdRegion(
+                    start=max(0.0, region.start - buffer_seconds),
+                    end=min(cap, region.end + buffer_seconds)
+                    if duration is not None
+                    else region.end + buffer_seconds,
+                    confidence=region.confidence,
+                    reason=region.reason,
+                    transcript_excerpt=region.transcript_excerpt,
+                    first_id=region.first_id,
+                    last_id=region.last_id,
+                )
+            )
+        regions = padded
 
-    for region in sorted_regions[1:]:
-        prev = merged[-1]
-        # Expand both edges by the buffer before checking overlap.
-        if region.start - buffer_seconds <= prev.end + buffer_seconds:
-            merged[-1] = prev.merge(region)
-        else:
-            merged.append(region)
-
-    return merged
+    return merge_regions(regions)
 
 
 def _resolve_output_path(
@@ -100,8 +104,8 @@ class AudioProcessor:
         print(result.summary())
     """
 
-    def __init__(self) -> None:
-        self._cfg = get_config()
+    def __init__(self, config: Config | None = None) -> None:
+        self._cfg = config or get_config()
 
     # ------------------------------------------------------------------
     # Public API
@@ -152,6 +156,14 @@ class AudioProcessor:
             f"({audio.frame_rate} Hz, {audio.channels} ch)"
         )
 
+        ad_regions, _ = sanitize_regions(
+            ad_regions,
+            original_duration_s,
+            stage="processor-input",
+            min_seconds=None,
+            max_seconds=None,
+        )
+
         # -- Fast path: no ads detected ------------------------------------
         if not ad_regions:
             console.print("[green]No ads to remove — exporting original audio.[/]")
@@ -171,7 +183,9 @@ class AudioProcessor:
             )
 
         # -- Merge overlapping / adjacent regions --------------------------
-        merged = _merge_ad_regions(ad_regions, self._cfg.buffer_seconds)
+        merged = _merge_ad_regions(
+            ad_regions, self._cfg.buffer_seconds, original_duration_s
+        )
         console.print(
             f"[bold blue]Removing[/] {len(merged)} ad region(s) "
             f"({len(ad_regions)} raw → {len(merged)} merged)"
@@ -262,7 +276,9 @@ class AudioProcessor:
                 output_path=str(resolved),
             )
 
-        merged = _merge_ad_regions(ad_regions, self._cfg.buffer_seconds)
+        merged = _merge_ad_regions(
+            ad_regions, self._cfg.buffer_seconds, original_duration_s
+        )
         total_ad_duration = sum(r.duration for r in merged)
         cleaned_duration_s = max(original_duration_s - total_ad_duration, 0.0)
 
@@ -317,6 +333,17 @@ class AudioProcessor:
             # Clamp to audio bounds
             ad_start_ms = max(0, min(ad_start_ms, total_ms))
             ad_end_ms = max(0, min(ad_end_ms, total_ms))
+
+            # Inverted / empty after clamp: skip without moving the cursor.
+            # The previous behaviour clamped start to EOF and end to near-EOF,
+            # kept the whole file, then appended the last ~1 s a second time.
+            if ad_start_ms >= ad_end_ms:
+                console.print(
+                    "[yellow]Warning:[/] Skipping invalid cut "
+                    f"{ad.start:.3f}s–{ad.end:.3f}s "
+                    "(empty or inverted after clamping to audio bounds)"
+                )
+                continue
 
             # Content *before* this ad
             if cursor_ms < ad_start_ms:

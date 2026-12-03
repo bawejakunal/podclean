@@ -11,8 +11,8 @@ Audio File → Transcribe (Whisper) → Detect Ads (Gemini AI) → Remove & Expo
 ```
 
 1. **Transcribe** — Uses [mlx-whisper](https://github.com/ml-explore/mlx-examples/tree/main/whisper) on Apple Silicon or [faster-whisper](https://github.com/SYSTRAN/faster-whisper) elsewhere to generate a timestamped transcript with word-level precision
-2. **Detect** — Sends the transcript to Google Gemini to identify sponsor reads, mid-rolls, self-promotions, and other ad segments
-3. **Remove** — Cuts the ad segments from the audio using [pydub](https://github.com/jiaaro/pydub) with smooth crossfade transitions
+2. **Detect** — Sends a numbered transcript (each line has an ID plus start **and** end time) to Google Gemini. The model returns line IDs, not free-form seconds; PodClean maps IDs back to word timestamps, then verifies with accept / reject / adjust-by-ID
+3. **Remove** — Cuts the ad segments from the audio using [pydub](https://github.com/jiaaro/pydub) with smooth crossfade transitions. Invalid regions (inverted, out of range, NaN) are dropped with a warning and never applied silently
 4. **Export** — Outputs a clean MP3 file ready to listen to
 
 ## Quick Start
@@ -138,11 +138,12 @@ podclean file episode.mp3 --preview
 ```
 
 #### Delete this run's local files after upload
-`--cleanup` deletes only the files that the same `file` / `feed` run created:
+`--cleanup` deletes **large audio** that the same `file` / `feed` run created:
 
 - the downloaded episode audio (`feed`, unless it was already cached)
-- the transcript JSON (unless a cached transcript was reused)
 - the cleaned output audio, **only once it has been uploaded** with `--upload`; otherwise it is kept and PodClean says so
+
+Transcripts and the per-run artifact folder under `~/.podclean/runs/` are **kept** so you can inspect what Gemini returned. Folders older than `PODCLEAN_RETENTION_DAYS` (default 14) are pruned at the start of the next run.
 
 Your input file, earlier runs' output, and anything on S3 are never touched.
 
@@ -163,15 +164,25 @@ podclean file episode.mp3 --model large-v3
 podclean file episode.mp3 --model mlx-community/whisper-large-v3-turbo
 ```
 
+#### Use a different Gemini model
+```bash
+podclean file episode.mp3 --llm-model gemini-3.5-flash
+podclean file episode.mp3 --llm-model gemini-3.8-flash --llm-thinking-level high
+```
+
 ## Options
 
 | Option | Description | Default |
 |--------|-------------|---------|
 | `--model` | Whisper model id for the **active** backend (HF repo on MLX; size/name on faster-whisper) | backend default |
+| `--llm-model` | Gemini model id for ad detection (or `LLM_MODEL`) | `gemini-3.5-flash` |
+| `--llm-fallback-model` | Gemini model to try after 429/503 retries | `gemini-3.8-flash` |
+| `--llm-thinking-level` | Gemini 3+ thinking level (`minimal`, `low`, `medium`, `high`, `xhigh`) | `medium` |
+| `--llm-temperature` | Sampling temperature (used on Gemini 2.5; omitted by default on 3+) | unset |
 | `--output` | Output file path | `./output/<name>_clean.mp3` |
 | `--preview` | Show detected ads without processing | off |
 | `--api-key` | Gemini API key (or set in .env) | — |
-| `--cleanup` | Delete files this run created: the download, the transcript, and the cleaned output once uploaded | off |
+| `--cleanup` | Delete large audio this run created (download + uploaded output). Transcripts and run artifacts are kept | off |
 
 ## Configuration (`.env`)
 
@@ -180,6 +191,13 @@ See [Configuration](#configuration) above for where these files are read from (`
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `GEMINI_API_KEY` | Google Gemini API key | *(required)* |
+| `LLM_MODEL` | Gemini model id for detection | `gemini-3.5-flash` |
+| `LLM_FALLBACK_MODEL` | Fallback model after 429/503 retries | `gemini-3.8-flash` |
+| `LLM_THINKING_LEVEL` | Gemini 3+ thinking level | `medium` |
+| `LLM_TEMPERATURE` | Sampling temperature (optional; omitted on Gemini 3+ unless set) | unset |
+| `PODCLEAN_RUNS_DIR` | Per-run artifact folder | `~/.podclean/runs` |
+| `PODCLEAN_RETENTION_DAYS` | How long to keep run artifacts | `14` |
+| `PODCLEAN_METRICS_PATH` | Append-only JSONL of per-run metrics | `~/.podclean/metrics.jsonl` |
 | `WHISPER_BACKEND` | `mlx` or `faster-whisper` | Darwin → `mlx`, else `faster-whisper` (or the installed backend) |
 | `WHISPER_MODEL` | Whisper model id (format depends on backend) | `mlx-community/whisper-large-v3-turbo` or `large-v3-turbo` |
 | `WHISPER_DEVICE` | Inference device | `gpu` (mlx) / `cpu` (faster-whisper; `cuda` when available) |
@@ -191,6 +209,22 @@ See [Configuration](#configuration) above for where these files are read from (`
 Runtime backend selection: `WHISPER_BACKEND` → whichever of `mlx-whisper` / `faster-whisper` is installed (platform default if both) → Darwin → mlx, otherwise faster-whisper. If the chosen backend is missing, the CLI errors with the exact `pip install` command to fix it.
 
 Switching backends also switches the model and device defaults, so a machine configured for MLX can run faster-whisper (and vice versa) without hand-editing `WHISPER_MODEL`. Anything you set explicitly is always kept.
+
+The default detection model is **Gemini 3.5 Flash** (`gemini-3.5-flash`), not flash-lite. As of December 2026 Google auto-routes that id to `gemini-3.6-flash`; PodClean logs the answering `model_version` on every call. Pin a different id with `LLM_MODEL` / `--llm-model` if you want a non-deprecated endpoint such as `gemini-3.6-flash` or `gemini-3.8-flash`.
+
+## Run artifacts
+
+Every `file` / `feed` run writes a folder under `~/.podclean/runs/<timestamp>_<slug>/` (see [docs/run-artifacts.md](docs/run-artifacts.md)):
+
+- `transcript.json` — Whisper output with word timestamps
+- `llm/` — raw request, raw response, model name, `model_version`, token usage
+- `stages/` — regions after each pipeline stage (chunk, merge, verify, filter, final)
+- `decisions.jsonl` — keep / repair / drop decisions
+- `metrics.json` — copied as one line onto `~/.podclean/metrics.jsonl`
+
+`--cleanup` does not delete this folder. Set `PODCLEAN_RETENTION_DAYS=0` to disable pruning (not recommended).
+
+The investigation behind the ID-based protocol is in [docs/boundary-quality-plan.md](docs/boundary-quality-plan.md).
 
 ## Performance
 
@@ -238,9 +272,13 @@ podclean/
 │   ├── fetcher.py          # RSS feed parsing & audio download
 │   ├── transcriber.py      # Whisper audio transcription
 │   ├── whisper_backend.py  # mlx vs faster-whisper selection
-│   ├── detector.py         # Gemini-based ad detection
+│   ├── detector.py         # Gemini-based ad detection (ID protocol)
+│   ├── gemini.py           # Model config, JSON schema, retries, fallback
 │   ├── processor.py        # Audio cutting & reassembly
+│   ├── regions.py          # Region validation / repair
+│   ├── runlog.py           # Per-run artifacts and retention
 │   └── models.py           # Data models
+├── docs/                   # Run artifacts + boundary-quality plan
 └── output/                 # Cleaned audio files
 ```
 
