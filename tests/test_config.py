@@ -175,20 +175,21 @@ class LlmConfigTest(TestCase):
     def test_default_model_is_gemini_35_flash(self) -> None:
         cfg = Config(gemini_api_key="k")
         self.assertEqual(cfg.llm_model, DEFAULT_LLM_MODEL)
-        self.assertEqual(DEFAULT_LLM_MODEL, "gemini-3.5-flash")
+        self.assertEqual(DEFAULT_LLM_MODEL, "gemini-3.8-flash")
         self.assertEqual(cfg.llm_fallback_model, DEFAULT_LLM_FALLBACK_MODEL)
+        self.assertEqual(DEFAULT_LLM_FALLBACK_MODEL, "gemini-3.6-flash")
         self.assertEqual(cfg.llm_thinking_level, "medium")
         self.assertEqual(cfg.retention_days, 14)
 
     def test_env_overrides_model_and_thinking(self) -> None:
-        os.environ["LLM_MODEL"] = "gemini-3.8-flash"
-        os.environ["LLM_FALLBACK_MODEL"] = "gemini-3.5-flash-lite"
+        os.environ["LLM_MODEL"] = "gemini-4-hydrogen"
+        os.environ["LLM_FALLBACK_MODEL"] = "gemini-3.8-flash"
         os.environ["LLM_THINKING_LEVEL"] = "high"
         os.environ["LLM_TEMPERATURE"] = "0.2"
         os.environ["PODCLEAN_RETENTION_DAYS"] = "7"
         cfg = Config(gemini_api_key="k")
-        self.assertEqual(cfg.llm_model, "gemini-3.8-flash")
-        self.assertEqual(cfg.llm_fallback_model, "gemini-3.5-flash-lite")
+        self.assertEqual(cfg.llm_model, "gemini-4-hydrogen")
+        self.assertEqual(cfg.llm_fallback_model, "gemini-3.8-flash")
         self.assertEqual(cfg.llm_thinking_level, "high")
         self.assertEqual(cfg.llm_temperature, 0.2)
         self.assertEqual(cfg.retention_days, 7)

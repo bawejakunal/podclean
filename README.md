@@ -166,8 +166,8 @@ podclean file episode.mp3 --model mlx-community/whisper-large-v3-turbo
 
 #### Use a different Gemini model
 ```bash
-podclean file episode.mp3 --llm-model gemini-3.5-flash
-podclean file episode.mp3 --llm-model gemini-3.8-flash --llm-thinking-level high
+podclean file episode.mp3 --llm-model gemini-3.8-flash
+podclean file episode.mp3 --llm-model gemini-4-hydrogen --llm-thinking-level high
 ```
 
 ## Options
@@ -175,10 +175,10 @@ podclean file episode.mp3 --llm-model gemini-3.8-flash --llm-thinking-level high
 | Option | Description | Default |
 |--------|-------------|---------|
 | `--model` | Whisper model id for the **active** backend (HF repo on MLX; size/name on faster-whisper) | backend default |
-| `--llm-model` | Gemini model id for ad detection (or `LLM_MODEL`) | `gemini-3.5-flash` |
-| `--llm-fallback-model` | Gemini model to try after 429/503 retries | `gemini-3.8-flash` |
-| `--llm-thinking-level` | Gemini 3+ thinking level (`minimal`, `low`, `medium`, `high`, `xhigh`) | `medium` |
-| `--llm-temperature` | Sampling temperature (used on Gemini 2.5; omitted by default on 3+) | unset |
+| `--llm-model` | Gemini model id for detection and verify (or `LLM_MODEL`) | `gemini-3.8-flash` |
+| `--llm-fallback-model` | Gemini model to try after 429/503 retries | `gemini-3.6-flash` |
+| `--llm-thinking-level` | Thinking level. Default model accepts `low`, `medium`, `high`. `gemini-4-hydrogen` also accepts `xhigh` | `medium` |
+| `--llm-temperature` | Sampling temperature (Gemini 2.5; omitted by default on Gemini 3 and 4) | unset |
 | `--output` | Output file path | `./output/<name>_clean.mp3` |
 | `--preview` | Show detected ads without processing | off |
 | `--api-key` | Gemini API key (or set in .env) | — |
@@ -191,10 +191,10 @@ See [Configuration](#configuration) above for where these files are read from (`
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `GEMINI_API_KEY` | Google Gemini API key | *(required)* |
-| `LLM_MODEL` | Gemini model id for detection | `gemini-3.5-flash` |
-| `LLM_FALLBACK_MODEL` | Fallback model after 429/503 retries | `gemini-3.8-flash` |
-| `LLM_THINKING_LEVEL` | Gemini 3+ thinking level | `medium` |
-| `LLM_TEMPERATURE` | Sampling temperature (optional; omitted on Gemini 3+ unless set) | unset |
+| `LLM_MODEL` | Gemini model id for detection and verify | `gemini-3.8-flash` |
+| `LLM_FALLBACK_MODEL` | Fallback model after 429/503 retries | `gemini-3.6-flash` |
+| `LLM_THINKING_LEVEL` | Thinking level (`medium` on the default model) | `medium` |
+| `LLM_TEMPERATURE` | Sampling temperature (optional; omitted on Gemini 3 and 4 unless set) | unset |
 | `PODCLEAN_RUNS_DIR` | Per-run artifact folder | `~/.podclean/runs` |
 | `PODCLEAN_RETENTION_DAYS` | How long to keep run artifacts (negative disables pruning) | `14` |
 | `PODCLEAN_METRICS_PATH` | Append-only JSONL of per-run metrics | `~/.podclean/metrics.jsonl` |
@@ -210,7 +210,11 @@ Runtime backend selection: `WHISPER_BACKEND` → whichever of `mlx-whisper` / `f
 
 Switching backends also switches the model and device defaults, so a machine configured for MLX can run faster-whisper (and vice versa) without hand-editing `WHISPER_MODEL`. Anything you set explicitly is always kept.
 
-The default detection model is **Gemini 3.5 Flash** (`gemini-3.5-flash`), not flash-lite. As of December 2026 Google auto-routes that id to `gemini-3.6-flash`; PodClean logs the answering `model_version` on every call. Pin a different id with `LLM_MODEL` / `--llm-model` if you want a non-deprecated endpoint such as `gemini-3.6-flash` or `gemini-3.8-flash`.
+The default detection and verify model is **Gemini 3.8 Flash** (`gemini-3.8-flash`), the newest stable Flash-line model that is not flash-lite. Checked on 3 Dec 2026 against [Google's models page](https://ai.google.dev/gemini-api/docs/models) and the [3.8 Flash model page](https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash). It is a stable id, not a preview and not a `*-latest` alias, and the deprecations page does not auto-route it. `gemini-3.5-flash` still routes to `gemini-3.6-flash`, and `gemini-3.7-flash` routes to `gemini-3.8-flash`.
+
+The fallback after 429/503 retries is `gemini-3.6-flash`, the previous stable Flash that is still served as itself. Gemini 4 has no Flash model. `gemini-4-hydrogen` is Google's recommended fast everyday model for new projects; set `LLM_MODEL=gemini-4-hydrogen` to A/B it. PodClean sends JSON schema output and `thinking_level` (default `medium`, which Hydrogen accepts; `xhigh` is also valid there) and omits temperature unless you set `LLM_TEMPERATURE`. `minimal` is rejected by both `gemini-3.8-flash` and `gemini-4-hydrogen`; PodClean moves it to `low` instead of sending it.
+
+`gemini-2.5-flash` is deprecated and auto-routes to `gemini-3.5-flash-lite`. That routing is the confirmed explanation for the Dec 1 detection speedup. Do not pin it.
 
 ## Run artifacts
 

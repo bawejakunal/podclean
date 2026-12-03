@@ -42,8 +42,8 @@ CLEANUP_HELP = (
 )
 
 LLM_MODEL_HELP = (
-    "Gemini model id for ad detection (or set LLM_MODEL). "
-    "Default: gemini-3.5-flash."
+    "Gemini model id for ad detection and verify (or set LLM_MODEL). "
+    "Default: gemini-3.8-flash. gemini-4-hydrogen is supported for A/B."
 )
 
 
@@ -423,19 +423,23 @@ def cli() -> None:
     "--llm-fallback-model",
     type=str,
     default=None,
-    help="Gemini model to try after 429/503 retries (or set LLM_FALLBACK_MODEL)",
+    help="Gemini model after 429/503 retries (or LLM_FALLBACK_MODEL). Default: gemini-3.6-flash.",
 )
 @click.option(
     "--llm-temperature",
     type=float,
     default=None,
-    help="Sampling temperature (Gemini 2.5; omitted by default on Gemini 3+)",
+    help="Sampling temperature (Gemini 2.5; omitted by default on Gemini 3 and 4)",
 )
 @click.option(
     "--llm-thinking-level",
     type=str,
     default=None,
-    help="Gemini 3+ thinking level: minimal, low, medium, high, xhigh (or LLM_THINKING_LEVEL)",
+    help=(
+        "Thinking level (or LLM_THINKING_LEVEL). Default medium. "
+        "gemini-3.8-flash: low, medium, high. "
+        "gemini-4-hydrogen also accepts xhigh."
+    ),
 )
 @click.option("--upload", is_flag=True, help="Upload cleaned audio to AWS S3")
 @click.option("--notify", is_flag=True, help="Send email notification with the download link")
@@ -556,19 +560,23 @@ def file(
     "--llm-fallback-model",
     type=str,
     default=None,
-    help="Gemini model to try after 429/503 retries (or set LLM_FALLBACK_MODEL)",
+    help="Gemini model after 429/503 retries (or LLM_FALLBACK_MODEL). Default: gemini-3.6-flash.",
 )
 @click.option(
     "--llm-temperature",
     type=float,
     default=None,
-    help="Sampling temperature (Gemini 2.5; omitted by default on Gemini 3+)",
+    help="Sampling temperature (Gemini 2.5; omitted by default on Gemini 3 and 4)",
 )
 @click.option(
     "--llm-thinking-level",
     type=str,
     default=None,
-    help="Gemini 3+ thinking level: minimal, low, medium, high, xhigh (or LLM_THINKING_LEVEL)",
+    help=(
+        "Thinking level (or LLM_THINKING_LEVEL). Default medium. "
+        "gemini-3.8-flash: low, medium, high. "
+        "gemini-4-hydrogen also accepts xhigh."
+    ),
 )
 @click.option("--upload", is_flag=True, help="Upload cleaned audio to AWS S3")
 @click.option("--notify", is_flag=True, help="Send email notification with the download link")

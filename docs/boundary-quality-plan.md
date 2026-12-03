@@ -1,6 +1,6 @@
 # PodClean ad-boundary quality: investigation and plan
 
-Status: research and planning. PRs 1–3 from section 7 (validation + artifacts, model config, ID-based protocol) are implemented in the tree; later PRs (eval harness, transcription A/B, edge refinement) are not.
+Status: research and planning. PRs 1–3 from section 7 (validation + artifacts, model config, ID-based protocol) are implemented in the tree; later PRs (eval harness, transcription A/B, edge refinement) are not. The default detection model in that tree is now `gemini-3.8-flash` (fallback `gemini-3.6-flash`), not `gemini-3.5-flash`.
 Written: Thu Dec 3, 2026, Pacific time. Scratch artifacts (transcripts, clips) were in `/workspace/podclean-boundary/` (not in the repo).
 
 Conventions: **[Fact]** is backed by a file, a log line or a measurement I ran. **[Hypothesis]** is not proven. Log citations are `/tmp/<file>:<line>`.
@@ -30,7 +30,7 @@ Conventions: **[Fact]** is backed by a file, a log line or a measurement I ran. 
    - There is no hard "chunk boundary" or "merge dropped it" explanation. The Indeed and Lowe's reads at about 9:40–11:24 lie entirely inside chunk 1 (0–15:00). They are not near the 14:00–15:00 overlap.
 2. **Region 2 probably deleted real interview content.** **[Fact]** Cleaned audio jumps mid-sentence at 81 s. **[Hypothesis]** The 53 s removed at original 1:33–2:26 was interview speech and not an ad. The LLM was shown a transcript and returned the right names with wrong times.
 3. **The verify pass is where the times are re-written.** **[Fact]** The final times come out of `_verify`: it sends the full transcript and the proposed JSON to Gemini and takes its rewritten list. `_verify` falls back to the originals only if the result is empty. **[Hypothesis]** I can't say whether the first pass or the verify pass introduced the bad numbers, because the raw LLM responses are never logged. 8 candidates became 4 at verify, so verify may also have dropped or merged the true 9:40 read. This is the first thing to log (P0).
-4. **The model on the other end may have changed on Dec 1.** **[Fact, from Google docs]** `gemini-2.5-flash` was retired on Dec 1, 2026 and is automatically routed to `gemini-3.5-flash-lite`. **[Fact]** The failures appear on Dec 2 and Dec 3, and detection also got much faster: 4.6 s for a 24-minute episode on Dec 2, against 51.7 s for a 14-minute episode on Dec 1. **[Hypothesis]** The routed model is a smaller one that is worse at converting `[MM:SS]` into seconds. The code never records which model answered, so this can't be confirmed from the logs.
+4. **The model on the other end changed on Dec 1.** **[Fact, confirmed on Google's models page, 3 Dec 2026](https://ai.google.dev/gemini-api/docs/models)** `gemini-2.5-flash` is deprecated and no longer selectable in Google AI Studio. API requests to that id automatically route to `gemini-3.5-flash-lite`. **[Fact]** The failures appear on Dec 2 and Dec 3, and detection also got much faster: 4.6 s for a 24-minute episode on Dec 2, against 51.7 s for a 14-minute episode on Dec 1. That routing to flash-lite is the explanation for the speedup. Those historical logs still do not contain `model_version`, because the code did not record which model answered.
 
 ---
 
@@ -226,7 +226,7 @@ Same transcripts, same label set, same prompt, same chunking. Change only model 
 
 | Config | Model string | Reasoning | Why |
 |---|---|---|---|
-| A0 | `gemini-2.5-flash` as coded today | default | Baseline. Log the answering model (`response.model_version`) to learn whether it is the routed `gemini-3.5-flash-lite`. |
+| A0 | `gemini-2.5-flash` as coded on Dec 1 | default | Historical baseline. Google's models page now confirms this id auto-routes to `gemini-3.5-flash-lite`. |
 | A1 | `gemini-3.5-flash-lite` | default | What Google says A0 now routes to. Confirms whether A0 = A1. |
 | A2 | `gemini-3.8-flash` | default and a higher thinking level | Mid-tier stronger model. |
 | A3 | `gemini-4-neon` | default and higher | Higher-end. |
@@ -281,7 +281,7 @@ Suggested order of work on the box in parallel: start collecting pinned audio an
 ## 8. Open questions and caveats
 
 - Which run Kunal heard: the cleaned Dec 2 episode matches his description (9–10 min, Black Friday ad), the cleaned Dec 3 file does not. Confirm with him.
-- Whether `gemini-2.5-flash` is actually being routed to `gemini-3.5-flash-lite` on Kunal's key is **[Hypothesis]**. It comes from Google's docs plus the faster detection times, not from any response metadata.
+- `gemini-2.5-flash` auto-routing to `gemini-3.5-flash-lite` is **[Fact]** on [Google's models page](https://ai.google.dev/gemini-api/docs/models) as of 3 Dec 2026, and it explains the Dec 1 detection speedup. The historical runs still have no `model_version` field, so the routed id was not observed in those logs.
 - The reading that the unit errors are digit-copying (21:47 ↔ 13:07, 39:00 ↔ 23:40) is **[Hypothesis]** based on the digits matching; raw responses were not logged.
 - Whisper observations are from a re-download and two concurrent runs; treat them as pointers to test, not conclusions.
 - The Nov 22 example from the task could not be verified: no log for that date exists on the box.

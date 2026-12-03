@@ -20,13 +20,27 @@ except ImportError:  # pragma: no cover - dependency declared in pyproject
 
 console = Console()
 
-# Gemini 3.5 Flash (not flash-lite). Source: Google Gemini API models page
-# https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash
-# Google currently auto-routes this ID to gemini-3.6-flash; the answering
-# model_version is recorded on every call.
-DEFAULT_LLM_MODEL = "gemini-3.5-flash"
-DEFAULT_LLM_FALLBACK_MODEL = "gemini-3.8-flash"
+# Newest stable Gemini Flash that is not flash-lite and does not auto-route.
+# Source (3 Dec 2026): https://ai.google.dev/gemini-api/docs/models
+# and https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash
+# gemini-3.5-flash routes to gemini-3.6-flash; gemini-3.7-flash routes here.
+# Do not use preview or *-latest aliases.
+DEFAULT_LLM_MODEL = "gemini-3.8-flash"
+# Previous stable Flash that is still served as itself (not auto-routed).
+# https://ai.google.dev/gemini-api/docs/deprecations
+DEFAULT_LLM_FALLBACK_MODEL = "gemini-3.6-flash"
 DEFAULT_THINKING_LEVEL = "medium"
+
+# Least to most thinking. Per-model sets are from
+# https://ai.google.dev/gemini-api/docs/thinking (3 Dec 2026).
+# gemini-3.8-flash rejects "minimal". gemini-4-hydrogen rejects "minimal"
+# and accepts "xhigh". Unknown ids are passed through.
+_THINKING_ORDER = ("minimal", "low", "medium", "high", "xhigh")
+_SUPPORTED_THINKING: dict[str, frozenset[str]] = {
+    "gemini-3.8-flash": frozenset({"low", "medium", "high"}),
+    "gemini-3.6-flash": frozenset({"minimal", "low", "medium", "high"}),
+    "gemini-4-hydrogen": frozenset({"low", "medium", "high", "xhigh"}),
+}
 
 RETRYABLE_CODES = {429, 503}
 
@@ -115,9 +129,54 @@ def uses_thinking_level(model: str) -> bool:
 
 
 def sampling_params_supported(model: str) -> bool:
-    """Gemini 3+ ignores temperature/top_p/top_k; we omit them by default."""
+    """Gemini 3+ and 4 ignore temperature; we omit it unless the caller set one.
+
+    The generateContent API documents temperature as ignored on Gemini 3.6
+    Flash and newer, including ``gemini-4-hydrogen``. Sending it is not a
+    400. The default path still omits it so an A/B on Hydrogen does not
+    inherit a Gemini 2.5 temperature of 0.
+    """
     major = gemini_major_version(model)
     return major is None or major < 3
+
+
+def model_id(model: str) -> str:
+    """Strip a ``models/`` prefix so lookups match the documented id."""
+    text = (model or "").strip().lower()
+    if text.startswith("models/"):
+        return text[len("models/") :]
+    return text
+
+
+def supported_thinking_levels(model: str) -> frozenset[str] | None:
+    """Return the documented thinking levels for *model*, or None if unknown."""
+    return _SUPPORTED_THINKING.get(model_id(model))
+
+
+def resolve_thinking_level(model: str, level: str | None) -> str | None:
+    """Return a thinking level this model accepts.
+
+    Unknown models keep the requested level. A known model that rejects the
+    level gets the nearest supported neighbor (``minimal`` → ``low``,
+    ``xhigh`` → ``high`` on Gemini 3.8 Flash).
+    """
+    if not level or not uses_thinking_level(model):
+        return None
+    supported = supported_thinking_levels(model)
+    if supported is None or level in supported:
+        return level
+    index = _THINKING_ORDER.index(level)
+    for distance in range(1, len(_THINKING_ORDER)):
+        for candidate_index in (index - distance, index + distance):
+            if 0 <= candidate_index < len(_THINKING_ORDER):
+                candidate = _THINKING_ORDER[candidate_index]
+                if candidate in supported:
+                    console.print(
+                        f"[yellow]thinking_level {level!r} is not supported on "
+                        f"{model_id(model)}; using {candidate!r}.[/]"
+                    )
+                    return candidate
+    return None
 
 
 @dataclass(frozen=True)
@@ -141,15 +200,15 @@ def plan_generation(
 ) -> GenerationPlan:
     """Build a generation plan, varying fields by model family.
 
-    * Gemini 3+: ``thinking_level`` (default medium), no temperature unless
-      the caller set one explicitly (Google documents sampling params as
-      deprecated / ignored on 3.x).
+    * Gemini 3 and 4, including ``gemini-3.8-flash`` and
+      ``gemini-4-hydrogen``: ``thinking_level`` (default medium, which both
+      accept), JSON schema when requested, no temperature unless the caller
+      set one. Unsupported levels are moved to the nearest accepted value.
     * Gemini 2.5 and earlier: temperature defaults to 0 when unset; no
       ``thinking_level`` (it 400s on those models).
     """
     level = normalize_thinking_level(thinking_level) if thinking_level else None
-    if level and not uses_thinking_level(model):
-        level = None
+    level = resolve_thinking_level(model, level)
 
     temp = temperature
     if temp is None and sampling_params_supported(model):
