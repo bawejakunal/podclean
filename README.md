@@ -264,6 +264,7 @@ python -m unittest discover -s tests
 ```
 podclean/
 ├── pyproject.toml          # Project config & dependencies
+├── AGENTS.md               # Invariants for coding agents
 ├── .env.example            # Template for ~/.config/podclean/.env or ./.env
 ├── .env                    # Local API key (not committed; optional)
 ├── podclean/
