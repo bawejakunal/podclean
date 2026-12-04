@@ -124,6 +124,51 @@ class SilenceSnapTest(TestCase):
         self.assertGreaterEqual(snapped, 0.5)
         self.assertLessEqual(snapped, 0.8)
 
+    def test_overlapping_word_bounds_stay_put(self) -> None:
+        audio = AudioSegment.silent(duration=1000)
+        snapped = snap_time(
+            audio,
+            edge_s=0.4,
+            hard_lo=0.5,
+            hard_hi=0.3,
+            radius_s=1.0,
+        )
+        self.assertAlmostEqual(snapped, 0.4)
+
+
+class MergeWordMetadataTest(TestCase):
+    def test_nested_region_keeps_the_outer_end_word(self) -> None:
+        outer = AdRegion(
+            start=0.0,
+            end=20.0,
+            confidence=0.9,
+            reason="outer",
+            first_word_id=1,
+            last_word_id=9,
+            start_snap_lo=0.0,
+            start_snap_hi=0.2,
+            end_snap_lo=19.0,
+            end_snap_hi=20.0,
+        )
+        inner = AdRegion(
+            start=5.0,
+            end=8.0,
+            confidence=0.8,
+            reason="inner",
+            first_word_id=3,
+            last_word_id=4,
+            start_snap_lo=4.5,
+            start_snap_hi=5.0,
+            end_snap_lo=7.5,
+            end_snap_hi=8.0,
+        )
+        merged = inner.merge(outer)
+        self.assertEqual(merged.end, 20.0)
+        self.assertEqual(merged.first_word_id, 1)
+        self.assertEqual(merged.last_word_id, 9)
+        self.assertEqual(merged.end_snap_lo, 19.0)
+        self.assertEqual(merged.end_snap_hi, 20.0)
+
 
 class CrossfadeDefaultTest(TestCase):
     def setUp(self) -> None:

@@ -108,7 +108,8 @@ class AdRegion:
 
     def merge(self, other: AdRegion) -> AdRegion:
         """Merge two overlapping regions into one."""
-        earlier, later = (self, other) if self.start <= other.start else (other, self)
+        earlier = self if self.start <= other.start else other
+        ending = self if self.end >= other.end else other
         first_ids = [i for i in (self.first_id, other.first_id) if i is not None]
         last_ids = [i for i in (self.last_id, other.last_id) if i is not None]
         return AdRegion(
@@ -120,11 +121,11 @@ class AdRegion:
             first_id=min(first_ids) if first_ids else None,
             last_id=max(last_ids) if last_ids else None,
             first_word_id=earlier.first_word_id,
-            last_word_id=later.last_word_id,
+            last_word_id=ending.last_word_id,
             start_snap_lo=earlier.start_snap_lo,
             start_snap_hi=earlier.start_snap_hi,
-            end_snap_lo=later.end_snap_lo,
-            end_snap_hi=later.end_snap_hi,
+            end_snap_lo=ending.end_snap_lo,
+            end_snap_hi=ending.end_snap_hi,
         )
 
     def to_dict(self) -> dict:

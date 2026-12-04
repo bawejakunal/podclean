@@ -239,7 +239,9 @@ def snap_time(
     nearest legal endpoint still inside the radius.
     """
     if hard_hi < hard_lo:
-        hard_lo, hard_hi = hard_hi, hard_lo
+        # Overlapping word timestamps leave no legal gap. Swapping the
+        # bounds would search inside a word.
+        return edge_s
     lo = max(hard_lo, edge_s - radius_s)
     hi = min(hard_hi, edge_s + radius_s)
     duration_s = len(audio) / 1000.0

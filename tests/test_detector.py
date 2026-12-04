@@ -377,6 +377,26 @@ class VerifyPassTest(TestCase):
         self.assertIn("B", reasons)
         self.assertTrue(any("unmatched_review" in d.flags for d in decisions))
 
+    def test_accept_applies_supplied_confidence(self) -> None:
+        index, proposed = self._index()
+        raw = json.dumps(
+            {
+                "reviews": [
+                    {
+                        "first_id": 1,
+                        "last_id": 2,
+                        "action": "accept",
+                        "confidence": 0.55,
+                    }
+                ]
+            }
+        )
+        kept, _decisions = apply_verification(raw, proposed, index)
+        accepted = next(r for r in kept if r.reason == "A")
+        untouched = next(r for r in kept if r.reason == "B")
+        self.assertAlmostEqual(accepted.confidence, 0.55)
+        self.assertAlmostEqual(untouched.confidence, 0.9)
+
     def test_all_rejects_returns_empty_list_not_failure(self) -> None:
         index, proposed = self._index()
         raw = json.dumps(

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
 from typing import Any
 
 from rich.console import Console
@@ -842,16 +843,24 @@ def apply_verification(
                 )
             )
         else:
+            accepted = match
+            raw_confidence = review.get("confidence")
+            if raw_confidence is not None:
+                try:
+                    accepted = replace(match, confidence=float(raw_confidence))
+                except (TypeError, ValueError):
+                    accepted = match
             decisions.append(
                 RegionDecision(
                     action="keep",
                     reason=str(review.get("reason") or "accepted"),
                     stage="verify",
                     original=match.to_dict(),
-                    region=match,
+                    region=accepted,
                     flags=["accepted"],
                 )
             )
+            match = accepted
         kept.append(match)
 
     # Proposals the model did not mention: keep (disagreement / omission)
