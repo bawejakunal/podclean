@@ -2,9 +2,10 @@
 
 Sends a numbered, timestamped podcast transcript to the Gemini API and
 parses structured JSON (line IDs, not free-form seconds) to identify ad
-segments.  Supports chunked processing, overlapping-region merging, an
-optional verification pass that can only accept / reject / adjust by ID,
-and configurable confidence filtering.
+segments.  One detect call covers the whole episode by default.  Overlapping
+windows are a fallback for very long transcripts, then merged.  An optional
+verification pass can only accept / reject / adjust by ID, and confidence
+filtering is configurable.
 """
 
 from __future__ import annotations
@@ -38,6 +39,53 @@ from podclean.transcript import TranscriptIndex, segments_in_window
 
 console = Console()
 
+# Conservative English heuristic for "is this transcript huge?". Numbered
+# transcript lines over-count slightly because of clocks and punctuation.
+_CHARS_PER_TOKEN = 4
+
+
+def estimate_prompt_tokens(text: str) -> int:
+    """Rough token count from character length (used only for chunk gating)."""
+    if not text:
+        return 0
+    return max(1, (len(text) + _CHARS_PER_TOKEN - 1) // _CHARS_PER_TOKEN)
+
+
+def _split_overlapping_windows(
+    segments: list[TranscriptSegment],
+    total_duration: float,
+    *,
+    chunk_duration: float,
+    chunk_overlap: float,
+) -> list[tuple[list[TranscriptSegment], float, float]]:
+    """Split *segments* into overlapping time windows.
+
+    Used only after the detect-chunk threshold is exceeded.  A window
+    longer than the episode (or an episode that fits in one window)
+    returns a single full-span tuple.
+    """
+    if not segments:
+        return []
+    if chunk_duration <= 0 or total_duration <= chunk_duration:
+        return [(segments, 0.0, total_duration)]
+
+    step = chunk_duration - chunk_overlap
+    if step <= 0:
+        step = chunk_duration
+
+    chunks: list[tuple[list[TranscriptSegment], float, float]] = []
+    chunk_start = 0.0
+    while chunk_start < total_duration:
+        chunk_end = chunk_start + chunk_duration
+        chunk_segments = segments_in_window(segments, chunk_start, chunk_end)
+        if chunk_segments:
+            chunks.append(
+                (chunk_segments, chunk_start, min(chunk_end, total_duration))
+            )
+        chunk_start += step
+    return chunks
+
+
 # ---------------------------------------------------------------------------
 # Prompt templates
 # ---------------------------------------------------------------------------
@@ -45,6 +93,15 @@ console = Console()
 _DETECTION_SYSTEM_PROMPT = """\
 You are an expert podcast ad detector. Analyze a timestamped transcript and
 identify every advertisement, sponsorship, or promotional segment.
+
+This input is often a **complete episode**, not a short excerpt. Walk the
+transcript from the first line to the last and return **every distinct ad
+break** you find: pre-roll, every mid-roll (episodes commonly have several),
+and post-roll. Do not stop after the first ad. Do not skip later breaks
+because you already emitted one. Separate breaks are separate regions —
+do not merge ads that have minutes of real show content between them. If
+this input is only a window of a longer episode, still return every ad
+inside THIS window.
 
 A product or service ad read is a **contiguous commercial pitch**, usually
 30–180 seconds (often 60–120 for host-reads). It is not a single brand-name
@@ -99,9 +156,10 @@ block**, or one merged region covering the whole break if they share the
 same bookends. Each region must last the full pitch. Never return a
 1–2 line stub whose `reason` lists every brand.
 
-Placement:
+Placement (list each one; a full episode usually has more than one):
 - Pre-roll: often right after the cold open / theme, before the interview.
-- Mid-roll: inserted mid-episode with bookend transitions.
+- Mid-roll: inserted mid-episode with bookend transitions. There are often
+  several distinct mid-rolls — emit each break, not only the first.
 - Post-roll: after wrap-up, before credits.
 
 Categories to detect:
@@ -155,7 +213,8 @@ Boundaries:
 - Prefer slightly wider boundaries over cutting into real content.
 
 Output:
-- Return a JSON object `{"ads": [...]}`. No commentary before or after.
+- Return a JSON object `{"ads": [...]}` containing **all** ad breaks in
+  this transcript, in chronological order. No commentary before or after.
 - Each element of `ads` must have:
     "first_id"           – integer, first transcript line of the ad
     "last_id"            – integer, last transcript line of the ad
@@ -247,6 +306,10 @@ class AdDetector:
             )
         self._run_log = run_log
         self._confidence_threshold = self._cfg.detection_confidence_threshold
+        self._chunk_threshold_seconds = (
+            self._cfg.detect_chunk_threshold_minutes * 60
+        )
+        self._chunk_threshold_tokens = self._cfg.detect_chunk_threshold_tokens
         self._chunk_duration = self._cfg.chunk_duration_minutes * 60
         self._chunk_overlap = self._cfg.chunk_overlap_minutes * 60
         self._verification_pass = self._cfg.verification_pass
@@ -265,10 +328,12 @@ class AdDetector:
 
         Pipeline:
         1. Number every transcript line with an ID and start+end times.
-        2. Split into overlapping chunks for long episodes.
-        3. Send each chunk to Gemini; parse first_id/last_id.
+        2. Send the full transcript in one detect call, unless duration or
+           a token estimate exceeds the chunk threshold; then split into
+           overlapping windows.
+        3. Parse first_id/last_id from each detect response.
         4. Map IDs back to word-bounded times; drop invalid mappings.
-        5. Merge overlapping detections across chunks.
+        5. Merge overlapping detections across windows when chunking ran.
         6. (Optional) Verify: accept / reject / adjust by ID only.
         7. Apply confidence-threshold filter and length bounds.
         8. Refine each edge to the first and last ad word.
@@ -296,20 +361,47 @@ class AdDetector:
             )
 
         chunks = self._build_chunks(index)
-        console.print(
-            f"  Split into [cyan]{len(chunks)}[/] chunk(s) for processing"
-        )
+        full_episode = len(chunks) == 1
+        if full_episode:
+            console.print(
+                "  Sending the full transcript in [cyan]1[/] detect call"
+            )
+        else:
+            console.print(
+                "  Episode exceeds chunk threshold "
+                f"({self._cfg.detect_chunk_threshold_minutes:g} min / "
+                f"{self._cfg.detect_chunk_threshold_tokens} tokens); "
+                f"split into [cyan]{len(chunks)}[/] overlapping window(s)"
+            )
+        if self._run_log is not None:
+            self._run_log.update_meta(
+                detect_calls=len(chunks),
+                detect_chunked=not full_episode,
+                detect_chunk_threshold_minutes=(
+                    self._cfg.detect_chunk_threshold_minutes
+                ),
+                detect_chunk_threshold_tokens=self._chunk_threshold_tokens,
+            )
 
         all_regions: list[AdRegion] = []
         for idx, (chunk_segments, chunk_start, chunk_end) in enumerate(chunks, 1):
-            with console.status(
-                f"  [yellow]Chunk {idx}/{len(chunks)}[/] – querying Gemini…"
-            ):
+            label = (
+                "Detect"
+                if full_episode
+                else f"Chunk {idx}/{len(chunks)}"
+            )
+            with console.status(f"  [yellow]{label}[/] – querying Gemini…"):
                 regions = self._detect_chunk(
-                    index, chunk_segments, idx, chunk_start, chunk_end
+                    index,
+                    chunk_segments,
+                    idx,
+                    chunk_start,
+                    chunk_end,
+                    full_episode=full_episode,
                 )
+            found = "Detect" if full_episode else f"Chunk {idx}"
             console.print(
-                f"  Chunk {idx}: found [magenta]{len(regions)}[/] candidate region(s)"
+                f"  {found}: found [magenta]{len(regions)}[/] candidate region(s)"
             )
             all_regions.extend(regions)
 
@@ -417,32 +509,39 @@ class AdDetector:
     # Chunking
     # ------------------------------------------------------------------
 
+    def _exceeds_chunk_threshold(
+        self, index: TranscriptIndex, total_duration: float
+    ) -> bool:
+        """True when the episode is long enough to split into windows."""
+        if total_duration > self._chunk_threshold_seconds:
+            return True
+        if self._chunk_threshold_tokens > 0:
+            tokens = estimate_prompt_tokens(index.format())
+            if tokens > self._chunk_threshold_tokens:
+                return True
+        return False
+
     def _build_chunks(
         self, index: TranscriptIndex
     ) -> list[tuple[list[TranscriptSegment], float, float]]:
-        """Split *index* into overlapping segment lists.
+        """Return overlapping windows, or one full-episode window.
 
-        Returns ``(chunk_segments, chunk_start, chunk_end)``.
+        Chunking runs only when duration or the token estimate exceeds the
+        configured threshold.  Returns ``(chunk_segments, chunk_start, chunk_end)``.
         """
         segments = index.segments
         if not segments:
             return []
 
         total_duration = segments[-1].end
-        if total_duration <= self._chunk_duration:
+        if not self._exceeds_chunk_threshold(index, total_duration):
             return [(segments, 0.0, total_duration)]
-
-        chunks: list[tuple[list[TranscriptSegment], float, float]] = []
-        chunk_start = 0.0
-
-        while chunk_start < total_duration:
-            chunk_end = chunk_start + self._chunk_duration
-            chunk_segments = segments_in_window(segments, chunk_start, chunk_end)
-            if chunk_segments:
-                chunks.append((chunk_segments, chunk_start, min(chunk_end, total_duration)))
-            chunk_start += self._chunk_duration - self._chunk_overlap
-
-        return chunks
+        return _split_overlapping_windows(
+            segments,
+            total_duration,
+            chunk_duration=self._chunk_duration,
+            chunk_overlap=self._chunk_overlap,
+        )
 
     # ------------------------------------------------------------------
     # Gemini interaction
@@ -455,27 +554,39 @@ class AdDetector:
         chunk_idx: int,
         chunk_start: float,
         chunk_end: float,
+        *,
+        full_episode: bool,
     ) -> list[AdRegion]:
-        """Send a single chunk to Gemini and parse ID-based regions."""
+        """Send one detect window to Gemini and parse ID-based regions."""
         transcript_text = index.format(chunk_segments)
-        prompt = (
-            f"{_DETECTION_SYSTEM_PROMPT}\n\n"
-            f"--- TRANSCRIPT (lines are global episode IDs) ---\n"
-            f"{transcript_text}\n--- END ---"
-        )
+        if full_episode:
+            frame = (
+                "--- FULL EPISODE TRANSCRIPT "
+                "(scan every line; list every ad break) ---\n"
+                f"{transcript_text}\n--- END ---"
+            )
+            call_name = "detect"
+        else:
+            frame = (
+                "--- TRANSCRIPT EXCERPT "
+                "(global episode IDs; one window of a longer episode) ---\n"
+                f"{transcript_text}\n--- END ---"
+            )
+            call_name = f"chunk-{chunk_idx}"
+        prompt = f"{_DETECTION_SYSTEM_PROMPT}\n\n{frame}"
         raw = self._call_gemini(
             prompt,
             schema=DETECTION_RESPONSE_SCHEMA,
-            call_name=f"chunk-{chunk_idx}",
+            call_name=call_name,
         )
         regions, decisions = parse_detection_payload(
-            raw, index, stage=f"chunk-{chunk_idx}"
+            raw, index, stage=call_name
         )
         self._record_decisions(decisions)
         if self._run_log is not None:
-            self._run_log.save_stage(f"chunk-{chunk_idx}", regions)
+            self._run_log.save_stage(call_name, regions)
             self._run_log.update_meta(
-                **{f"chunk_{chunk_idx}_window": [chunk_start, chunk_end]}
+                **{f"{call_name}_window": [chunk_start, chunk_end]}
             )
         return regions
 

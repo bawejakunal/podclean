@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import time
 from dataclasses import dataclass, field
@@ -42,6 +43,20 @@ _SUPPORTED_THINKING: dict[str, frozenset[str]] = {
 }
 
 RETRYABLE_CODES = {429, 503}
+
+# Free-tier daily caps are per model. Retrying a 429 that is a daily quota
+# error burns extra requests (and minutes) without recovering. Rate-limit
+# 429s still retry; daily-quota 429s skip to the fallback or fail fast.
+_DAILY_QUOTA_RE = re.compile(
+    r"per[\s_-]*day|daily\s+quota|generaterequestsperday|requestsperday",
+    re.IGNORECASE,
+)
+_MINUTE_QUOTA_RE = re.compile(
+    r"per[\s_-]*minute|requestsperminute|generaterequestsperminute",
+    re.IGNORECASE,
+)
+# Retry-After / retryDelay this long is a reset window, not a brief RPM pause.
+_QUOTA_FAIL_FAST_DELAY_SECONDS = 300.0
 
 DETECTION_RESPONSE_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -296,15 +311,138 @@ def usage_from_response(response: Any) -> dict[str, Any]:
     return usage
 
 
+class GeminiQuotaExceeded(RuntimeError):
+    """Daily Gemini request quota is exhausted on the configured models."""
+
+
+_STATUS_CODES = {"RESOURCE_EXHAUSTED": 429, "UNAVAILABLE": 503}
+
+
 def _error_code(exc: BaseException) -> int | None:
-    for attr in ("code", "status_code"):
+    for attr in ("code", "status_code", "status"):
         value = getattr(exc, attr, None)
         if isinstance(value, int):
             return value
-    status = getattr(exc, "status", None)
-    if isinstance(status, str) and status.isdigit():
-        return int(status)
+        if isinstance(value, str):
+            if value.isdigit():
+                return int(value)
+            mapped = _STATUS_CODES.get(value.upper())
+            if mapped is not None:
+                return mapped
     return None
+
+
+def _flatten_error(exc: BaseException) -> str:
+    """Concatenate message, status, and nested details for quota matching."""
+    parts: list[str] = [str(exc)]
+    for attr in ("message", "status", "reason", "details", "error"):
+        value = getattr(exc, attr, None)
+        if value is None or value is exc:
+            continue
+        if isinstance(value, (dict, list)):
+            try:
+                parts.append(json.dumps(value, default=str))
+            except TypeError:
+                parts.append(str(value))
+        else:
+            parts.append(str(value))
+    return " ".join(parts)
+
+
+def _retry_delay_seconds(exc: BaseException) -> float | None:
+    """Best-effort Retry-After / retryDelay from a Gemini error."""
+    for attr in ("retry_delay", "retryDelay", "retry_after"):
+        value = getattr(exc, attr, None)
+        parsed = _parse_delay(value)
+        if parsed is not None:
+            return parsed
+    details = getattr(exc, "details", None)
+    if isinstance(details, list):
+        for item in details:
+            if not isinstance(item, dict):
+                continue
+            for key in ("retryDelay", "retry_delay"):
+                parsed = _parse_delay(item.get(key))
+                if parsed is not None:
+                    return parsed
+            metadata = item.get("metadata")
+            if isinstance(metadata, dict):
+                for key in ("retryDelay", "retry_delay", "retry_after"):
+                    parsed = _parse_delay(metadata.get(key))
+                    if parsed is not None:
+                        return parsed
+    match = re.search(
+        r"retry[\s_-]*(?:after|delay)\D+(\d+(?:\.\d+)?)\s*(s|sec|seconds|m|min|minutes)?",
+        _flatten_error(exc),
+        re.IGNORECASE,
+    )
+    if match:
+        amount = float(match.group(1))
+        unit = (match.group(2) or "s").lower()
+        if unit.startswith("m"):
+            amount *= 60
+        return amount
+    return None
+
+
+def _parse_delay(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    seconds = getattr(value, "total_seconds", None)
+    if callable(seconds):
+        try:
+            return float(seconds())
+        except (TypeError, ValueError):
+            return None
+    if isinstance(value, dict):
+        if "seconds" in value:
+            try:
+                extra = float(value.get("nanos", 0) or 0) / 1_000_000_000
+                return float(value["seconds"]) + extra
+            except (TypeError, ValueError):
+                return None
+        for key in ("retryDelay", "retry_delay"):
+            parsed = _parse_delay(value.get(key))
+            if parsed is not None:
+                return parsed
+    if isinstance(value, str):
+        text = value.strip().lower()
+        match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(s|sec|seconds|m|min|minutes)?", text)
+        if match:
+            amount = float(match.group(1))
+            unit = (match.group(2) or "s")
+            if unit.startswith("m"):
+                amount *= 60
+            return amount
+    return None
+
+
+def is_daily_quota_error(exc: BaseException) -> bool:
+    """True when a 429 looks like a daily quota, not a brief rate limit."""
+    blob = _flatten_error(exc)
+    daily = bool(_DAILY_QUOTA_RE.search(blob))
+    per_minute = bool(_MINUTE_QUOTA_RE.search(blob))
+    if daily:
+        return True
+    if per_minute:
+        return False
+    delay = _retry_delay_seconds(exc)
+    if delay is not None and delay >= _QUOTA_FAIL_FAST_DELAY_SECONDS:
+        return True
+    return False
+
+
+def _quota_message(models: list[str]) -> str:
+    tried = " and ".join(models)
+    return (
+        f"Gemini daily quota exceeded on {tried}. "
+        "The free tier allows 20 requests per day per model. "
+        "Wait until the quota resets (typically midnight Pacific) "
+        "or use a paid plan / a model that still has quota "
+        "(LLM_MODEL / LLM_FALLBACK_MODEL)."
+    )
 
 
 class GeminiClient:
@@ -350,18 +488,29 @@ class GeminiClient:
         call_name: str = "call",
         json_mode: bool = True,
     ) -> GeminiResult:
-        """Call Gemini, retrying 429/503, then falling back to a second model."""
+        """Call Gemini, retrying 429/503, then falling back to a second model.
+
+        Daily-quota 429s skip remaining retries on that model (they cannot
+        recover until the cap resets) and move to the fallback, or fail
+        with :class:`GeminiQuotaExceeded`.
+        """
         models = [self.model]
         if self.fallback_model:
             models.append(self.fallback_model)
 
         last_error: BaseException | None = None
+        quota_exhausted: list[str] = []
         for model_index, model in enumerate(models):
             used_fallback = model_index > 0
             if used_fallback:
+                reason = (
+                    "daily quota"
+                    if quota_exhausted
+                    else "retries"
+                )
                 console.print(
                     f"[yellow]Falling back to model[/] [cyan]{model}[/] "
-                    f"after retries on {self.model}"
+                    f"after {reason} on {self.model}"
                 )
             plan = plan_generation(
                 model,
@@ -371,6 +520,7 @@ class GeminiClient:
                 json_mode=json_mode,
             )
             attempts = max(1, self.max_retries)
+            daily_quota = False
             for attempt in range(attempts):
                 try:
                     result = self._once(prompt, plan)
@@ -381,6 +531,15 @@ class GeminiClient:
                     last_error = exc
                     code = _error_code(exc)
                     retryable = code in RETRYABLE_CODES
+                    daily_quota = retryable and is_daily_quota_error(exc)
+                    if daily_quota:
+                        quota_exhausted.append(model)
+                        console.print(
+                            f"[yellow]Gemini daily quota exceeded on[/] "
+                            f"[cyan]{model}[/] "
+                            f"(free tier is 20 requests/day per model)."
+                        )
+                        break
                     if retryable and attempt < attempts - 1:
                         wait = self.retry_base_seconds * (attempt + 1)
                         console.print(
@@ -397,6 +556,12 @@ class GeminiClient:
                         break
                     console.print(f"[bold red]Gemini API error:[/] {exc}")
                     raise
+            if daily_quota and model_index < len(models) - 1:
+                continue
+            if daily_quota:
+                message = _quota_message(quota_exhausted or [model])
+                console.print(f"[bold red]{message}[/]")
+                raise GeminiQuotaExceeded(message) from last_error
         assert last_error is not None
         raise last_error
 

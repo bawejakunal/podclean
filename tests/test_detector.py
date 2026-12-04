@@ -15,6 +15,7 @@ from podclean.detector import (
     _VERIFICATION_SYSTEM_PROMPT,
     AdDetector,
     apply_verification,
+    estimate_prompt_tokens,
     parse_detection_payload,
     timestamp_label_to_seconds,
 )
@@ -142,6 +143,10 @@ class DetectionPromptGuidanceTest(TestCase):
             "merch store",
             "transcript_excerpt",
             '{"ads": [...]}',
+            "complete episode",
+            "every distinct ad break",
+            "Do not stop after the first ad",
+            "every mid-roll",
         )
         for phrase in required:
             with self.subTest(phrase=phrase):
@@ -184,6 +189,10 @@ _WHISPER_ENV = (
     "LLM_FALLBACK_MODEL",
     "LLM_TEMPERATURE",
     "LLM_THINKING_LEVEL",
+    "DETECT_CHUNK_THRESHOLD_MINUTES",
+    "DETECT_CHUNK_THRESHOLD_TOKENS",
+    "CHUNK_DURATION_MINUTES",
+    "CHUNK_OVERLAP_MINUTES",
 )
 
 
@@ -484,9 +493,10 @@ class IdPipelineTest(TestCase):
         self.assertEqual(regions[0].first_id, 2)
         self.assertAlmostEqual(regions[0].start, 10.2)
         self.assertAlmostEqual(regions[0].end, 19.5)
-        self.assertEqual(fake.calls[0]["call_name"], "chunk-1")
+        self.assertEqual(fake.calls[0]["call_name"], "detect")
         self.assertEqual(fake.calls[1]["call_name"], "edge-1")
         self.assertIn("[#2 ", fake.calls[0]["prompt"])
+        self.assertIn("FULL EPISODE TRANSCRIPT", fake.calls[0]["prompt"])
         self.assertIn("[w1 ", fake.calls[1]["prompt"])
 
     def test_chunk_overlap_merges_touching_id_regions(self) -> None:
@@ -507,12 +517,79 @@ class IdPipelineTest(TestCase):
                 _ad_json(30, 32, reason="chunk2-head"),
             ]
         )
-        cfg = _make_config(self.root)
+        cfg = _make_config(
+            self.root,
+            detect_chunk_threshold_minutes=0,
+            chunk_duration_minutes=15,
+            chunk_overlap_minutes=1,
+        )
         detector = AdDetector(config=cfg, client=fake)
         regions = detector.detect_ads(segments)
         self.assertEqual(len(fake.calls), 2)
+        self.assertEqual(fake.calls[0]["call_name"], "chunk-1")
+        self.assertEqual(fake.calls[1]["call_name"], "chunk-2")
+        self.assertIn("TRANSCRIPT EXCERPT", fake.calls[0]["prompt"])
         self.assertEqual(len(regions), 1)
         self.assertEqual(regions[0].first_id, 29)
         self.assertEqual(regions[0].last_id, 32)
         self.assertAlmostEqual(regions[0].start, 14 * 60)
         self.assertAlmostEqual(regions[0].end, 16 * 60)
+
+    def test_episode_under_threshold_uses_one_detect_call(self) -> None:
+        # 16 minutes — two 15-minute windows under the old default, one
+        # call now that the threshold is 3 hours.
+        segments = [
+            TranscriptSegment(
+                start=float(i * 30),
+                end=float(i * 30 + 30),
+                text=f"seg {i}",
+            )
+            for i in range(32)
+        ]
+        fake = FakeGeminiClient([json.dumps({"ads": []})])
+        detector = AdDetector(config=_make_config(self.root), client=fake)
+        regions = detector.detect_ads(segments)
+        self.assertEqual(regions, [])
+        self.assertEqual(len(fake.calls), 1)
+        self.assertEqual(fake.calls[0]["call_name"], "detect")
+        self.assertIn("FULL EPISODE TRANSCRIPT", fake.calls[0]["prompt"])
+        self.assertIn("Do not stop after the first ad", fake.calls[0]["prompt"])
+
+    def test_token_threshold_splits_into_overlapping_windows(self) -> None:
+        segments = [
+            TranscriptSegment(
+                start=float(i * 30),
+                end=float(i * 30 + 30),
+                text=f"seg {i}",
+            )
+            for i in range(32)
+        ]
+        fake = FakeGeminiClient(
+            [
+                _ad_json(29, 30, reason="chunk1-tail"),
+                _ad_json(30, 32, reason="chunk2-head"),
+            ]
+        )
+        cfg = _make_config(
+            self.root,
+            detect_chunk_threshold_minutes=999,
+            detect_chunk_threshold_tokens=1,
+            chunk_duration_minutes=15,
+            chunk_overlap_minutes=1,
+        )
+        detector = AdDetector(config=cfg, client=fake)
+        regions = detector.detect_ads(segments)
+        self.assertEqual(len(fake.calls), 2)
+        self.assertEqual([c["call_name"] for c in fake.calls], ["chunk-1", "chunk-2"])
+        self.assertEqual(len(regions), 1)
+        self.assertEqual(regions[0].first_id, 29)
+        self.assertEqual(regions[0].last_id, 32)
+
+
+class TokenEstimateTest(TestCase):
+    def test_empty_is_zero(self) -> None:
+        self.assertEqual(estimate_prompt_tokens(""), 0)
+
+    def test_four_characters_count_as_one_token(self) -> None:
+        self.assertEqual(estimate_prompt_tokens("abcd"), 1)
+        self.assertEqual(estimate_prompt_tokens("abcde"), 2)
