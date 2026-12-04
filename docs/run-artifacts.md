@@ -9,9 +9,12 @@ Every `podclean file` / `podclean feed` invocation creates a folder:
   metrics.json           # one-run summary (also appended to ~/.podclean/metrics.jsonl)
   decisions.jsonl        # keep / repair / drop per region, per stage
   llm/
-    chunk-1-request.txt
+    detect-request.txt       # full-episode detect (typical)
+    detect-response.txt
+    detect-meta.json         # model, model_version, token usage
+    chunk-1-request.txt      # only when the episode exceeds the chunk threshold
     chunk-1-response.txt
-    chunk-1-meta.json    # model, model_version, token usage
+    chunk-1-meta.json
     verify-request.txt
     verify-response.txt
     verify-meta.json
@@ -19,7 +22,7 @@ Every `podclean file` / `podclean feed` invocation creates a folder:
     edge-1-response.txt
     edge-1-meta.json
   stages/
-    chunk-1.json
+    detect.json              # or chunk-1.json, chunk-2.json, …
     chunk-candidates.json
     merged.json
     verified.json
@@ -56,6 +59,10 @@ Invalid regions (`start >= end`, out of range, NaN) are dropped with a warning a
 | `LLM_FALLBACK_MODEL` / `--llm-fallback-model` | `gemini-3.8-flash` | Used after 429/503 retries |
 | `LLM_THINKING_LEVEL` / `--llm-thinking-level` | `medium` | Valid on Hydrogen (`low`/`medium`/`high`/`xhigh`) and on 3.8 Flash (`low`/`medium`/`high`) |
 | `LLM_TEMPERATURE` / `--llm-temperature` | unset | Omitted on Gemini 3 and 4 (including Hydrogen) unless you set it; sent on Gemini 2.5 |
+| `DETECT_CHUNK_THRESHOLD_MINUTES` | `180` | Detect stays one call until the episode is longer than this (`0` = always chunk) |
+| `DETECT_CHUNK_THRESHOLD_TOKENS` | `200000` | Also chunk if the formatted transcript is estimated over this (`0` disables) |
+| `CHUNK_DURATION_MINUTES` | `15` | Window size used only after the threshold is exceeded |
+| `CHUNK_OVERLAP_MINUTES` | `1` | Overlap between those windows |
 | `PODCLEAN_RUNS_DIR` | `~/.podclean/runs` | Artifact root |
 | `PODCLEAN_RETENTION_DAYS` | `14` | Age after which run folders are deleted (negative disables pruning) |
 | `PODCLEAN_METRICS_PATH` | `~/.podclean/metrics.jsonl` | Append-only metrics |

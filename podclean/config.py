@@ -16,6 +16,14 @@ from podclean.gemini import (
     DEFAULT_THINKING_LEVEL,
     normalize_thinking_level,
 )
+
+# Detect sends the whole episode until duration or a token estimate exceeds
+# these. 15-minute overlapping windows are only the fallback split, used
+# when a transcript is long enough to justify more than one request.
+DEFAULT_DETECT_CHUNK_THRESHOLD_MINUTES = 180.0
+DEFAULT_DETECT_CHUNK_THRESHOLD_TOKENS = 200_000
+DEFAULT_CHUNK_DURATION_MINUTES = 15
+DEFAULT_CHUNK_OVERLAP_MINUTES = 1
 from podclean.whisper_backend import (
     BackendName,
     WhisperSettings,
@@ -148,8 +156,12 @@ class Config:
     llm_temperature: float | None = None
     llm_thinking_level: str = DEFAULT_THINKING_LEVEL
     detection_confidence_threshold: float = 0.6
-    chunk_duration_minutes: int = 15
-    chunk_overlap_minutes: int = 1
+    # Chunk only when the episode is longer than this (or the token estimate).
+    detect_chunk_threshold_minutes: float = DEFAULT_DETECT_CHUNK_THRESHOLD_MINUTES
+    detect_chunk_threshold_tokens: int = DEFAULT_DETECT_CHUNK_THRESHOLD_TOKENS
+    # Window size / overlap used only after the threshold is exceeded.
+    chunk_duration_minutes: int = DEFAULT_CHUNK_DURATION_MINUTES
+    chunk_overlap_minutes: int = DEFAULT_CHUNK_OVERLAP_MINUTES
     verification_pass: bool = True
     min_ad_seconds: float = 10.0
     max_ad_seconds: float = 300.0
@@ -279,6 +291,21 @@ class Config:
             errors.append("MAX_AD_SECONDS must be > 0.")
         if self.min_ad_seconds > self.max_ad_seconds:
             errors.append("MIN_AD_SECONDS cannot exceed MAX_AD_SECONDS.")
+        if self.detect_chunk_threshold_minutes < 0:
+            errors.append("DETECT_CHUNK_THRESHOLD_MINUTES must be >= 0.")
+        if self.detect_chunk_threshold_tokens < 0:
+            errors.append("DETECT_CHUNK_THRESHOLD_TOKENS must be >= 0.")
+        if self.chunk_duration_minutes <= 0:
+            errors.append("CHUNK_DURATION_MINUTES must be > 0.")
+        if self.chunk_overlap_minutes < 0:
+            errors.append("CHUNK_OVERLAP_MINUTES must be >= 0.")
+        if (
+            self.chunk_duration_minutes > 0
+            and self.chunk_overlap_minutes >= self.chunk_duration_minutes
+        ):
+            errors.append(
+                "CHUNK_OVERLAP_MINUTES must be smaller than CHUNK_DURATION_MINUTES."
+            )
         try:
             normalize_thinking_level(self.llm_thinking_level)
         except ValueError as exc:
@@ -341,6 +368,18 @@ class Config:
         max_ad = os.getenv("MAX_AD_SECONDS")
         if max_ad:
             self.max_ad_seconds = float(max_ad)
+        threshold_min = os.getenv("DETECT_CHUNK_THRESHOLD_MINUTES")
+        if threshold_min:
+            self.detect_chunk_threshold_minutes = float(threshold_min)
+        threshold_tok = os.getenv("DETECT_CHUNK_THRESHOLD_TOKENS")
+        if threshold_tok:
+            self.detect_chunk_threshold_tokens = int(threshold_tok)
+        chunk_dur = os.getenv("CHUNK_DURATION_MINUTES")
+        if chunk_dur:
+            self.chunk_duration_minutes = int(chunk_dur)
+        chunk_overlap = os.getenv("CHUNK_OVERLAP_MINUTES")
+        if chunk_overlap:
+            self.chunk_overlap_minutes = int(chunk_overlap)
 
     def whisper_settings_for(self, backend: BackendName) -> WhisperSettings:
         """Return the model/device/compute to use when running *backend*.

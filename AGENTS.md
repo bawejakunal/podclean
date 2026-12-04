@@ -7,7 +7,7 @@ Notes for coding agents working in this repo. User-facing setup lives in the REA
 PodClean is a Python 3.11+ CLI (`podclean`) that removes spoken podcast ads:
 
 1. Transcribe with mlx-whisper (Apple Silicon) or faster-whisper (elsewhere). Word timestamps stay on and are stored on each segment.
-2. Detect ads with Gemini over chunked transcript lines.
+2. Detect ads with Gemini in one call by default (chunk only above a duration/token threshold).
 3. Verify, then refine each region to the first and last ad word.
 4. Cut with pydub. Snap each edge to a nearby silence gap, then join with a short crossfade.
 
@@ -61,7 +61,7 @@ Default detection and verify model is `gemini-4-hydrogen` (stable, not a preview
 
 `google-genai` must stay at `>=1.40` (that is what exposes `thinking_level`). Log `model_version` and token usage. `gemini-2.5-flash` auto-routes to `gemini-3.5-flash-lite`; do not use it.
 
-Config: `LLM_MODEL`, `LLM_FALLBACK_MODEL`, `LLM_THINKING_LEVEL`, `LLM_TEMPERATURE`, plus `--llm-model`, `--llm-fallback-model`, `--llm-thinking-level`, `--llm-temperature`. An invalid temperature must fail `Config.validate()`, not be ignored.
+Config: `LLM_MODEL`, `LLM_FALLBACK_MODEL`, `LLM_THINKING_LEVEL`, `LLM_TEMPERATURE`, plus `--llm-model`, `--llm-fallback-model`, `--llm-thinking-level`, `--llm-temperature`. An invalid temperature must fail `Config.validate()`, not be ignored. Detect chunking: `DETECT_CHUNK_THRESHOLD_MINUTES` (default 180), `DETECT_CHUNK_THRESHOLD_TOKENS` (default 200000), `CHUNK_DURATION_MINUTES` (15), `CHUNK_OVERLAP_MINUTES` (1). Daily-quota 429s skip retries on that model and fall back or fail fast; do not hammer a model that is out of daily quota.
 
 ## Artifacts and cleanup
 
@@ -78,7 +78,7 @@ Each `file` / `feed` run writes `~/.podclean/runs/<id>/` (`runlog.py`): transcri
 | `podclean/cli.py` | Click commands, pipeline, cleanup |
 | `podclean/config.py` | Env and `.env` layering |
 | `podclean/transcriber.py`, `whisper_backend.py` | Backend selection |
-| `podclean/detector.py` | Prompts, chunking, verify, word-edge call |
+| `podclean/detector.py` | Prompts, single-call detect, chunk fallback, verify, word-edge call |
 | `podclean/edges.py` | Word-index refinement and silence snap |
 | `podclean/gemini.py` | SDK client, schema, retries |
 | `podclean/transcript.py` | Line IDs and time mapping |

@@ -11,7 +11,10 @@ from podclean.gemini import (
     DETECTION_RESPONSE_SCHEMA,
     RETRYABLE_CODES,
     GeminiClient,
+    GeminiQuotaExceeded,
     GeminiResult,
+    _error_code,
+    is_daily_quota_error,
     plan_generation,
     sampling_params_supported,
     uses_thinking_level,
@@ -98,9 +101,24 @@ class PlanGenerationTest(TestCase):
 
 
 class _FakeAPIError(Exception):
-    def __init__(self, code: int, message: str = "busy") -> None:
+    def __init__(
+        self,
+        code: int | str = 429,
+        message: str = "busy",
+        *,
+        status: str | None = None,
+        details: object = None,
+        retry_delay: object = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
+        self.message = message
+        if status is not None:
+            self.status = status
+        if details is not None:
+            self.details = details
+        if retry_delay is not None:
+            self.retry_delay = retry_delay
 
 
 class _FakeModels:
@@ -175,3 +193,96 @@ class FallbackClientTest(TestCase):
         result = client.generate("prompt", call_name="t")
         self.assertEqual(result.text, '{"ads": []}')
         self.assertEqual(len(inner.models.calls), 1)
+
+    def test_daily_quota_skips_retries_and_uses_fallback(self) -> None:
+        ok = SimpleNamespace(
+            text='{"ads": []}',
+            model_version="gemini-3.8-flash-actual",
+            usage_metadata=None,
+        )
+        inner = SimpleNamespace(
+            models=_FakeModels(
+                [
+                    _FakeAPIError(
+                        429,
+                        "You exceeded your current quota",
+                        details=[
+                            {
+                                "reason": "RATE_LIMIT_EXCEEDED",
+                                "metadata": {
+                                    "quota_limit": (
+                                        "GenerateRequestsPerDayPerProjectPerModel"
+                                    )
+                                },
+                            }
+                        ],
+                    ),
+                    ok,
+                ]
+            )
+        )
+        client = GeminiClient(
+            "key",
+            model="gemini-4-hydrogen",
+            fallback_model="gemini-3.8-flash",
+            max_retries=3,
+            retry_base_seconds=0,
+            inner=inner,
+        )
+        result = client.generate("prompt", schema=DETECTION_RESPONSE_SCHEMA, call_name="t")
+        self.assertTrue(result.used_fallback)
+        self.assertEqual(result.model, "gemini-3.8-flash")
+        self.assertEqual(len(inner.models.calls), 2)
+        self.assertEqual(inner.models.calls[0]["model"], "gemini-4-hydrogen")
+        self.assertEqual(inner.models.calls[1]["model"], "gemini-3.8-flash")
+
+    def test_daily_quota_on_both_models_fails_fast(self) -> None:
+        daily = _FakeAPIError(
+            429,
+            "RESOURCE_EXHAUSTED: GenerateRequestsPerDayPerProjectPerModel",
+        )
+        inner = SimpleNamespace(models=_FakeModels([daily, daily]))
+        client = GeminiClient(
+            "key",
+            model="gemini-4-hydrogen",
+            fallback_model="gemini-3.8-flash",
+            max_retries=3,
+            retry_base_seconds=0,
+            inner=inner,
+        )
+        with self.assertRaises(GeminiQuotaExceeded) as raised:
+            client.generate("prompt", call_name="t")
+        self.assertIn("20 requests per day", str(raised.exception))
+        self.assertIn("gemini-4-hydrogen", str(raised.exception))
+        self.assertIn("gemini-3.8-flash", str(raised.exception))
+        self.assertEqual(len(inner.models.calls), 2)
+
+
+class DailyQuotaDetectionTest(TestCase):
+    def test_per_day_limit_is_daily_quota(self) -> None:
+        exc = _FakeAPIError(
+            429,
+            "quota exceeded",
+            details=[{"metadata": {"quota_limit": "GenerateRequestsPerDay"}}],
+        )
+        self.assertTrue(is_daily_quota_error(exc))
+
+    def test_per_minute_limit_is_not_daily_quota(self) -> None:
+        exc = _FakeAPIError(
+            429,
+            "quota exceeded",
+            details=[{"metadata": {"quota_limit": "GenerateRequestsPerMinute"}}],
+        )
+        self.assertFalse(is_daily_quota_error(exc))
+
+    def test_long_retry_delay_is_treated_as_daily_quota(self) -> None:
+        exc = _FakeAPIError(429, "RESOURCE_EXHAUSTED", retry_delay="3600s")
+        self.assertTrue(is_daily_quota_error(exc))
+
+    def test_short_retry_delay_is_not_daily_quota(self) -> None:
+        exc = _FakeAPIError(429, "RESOURCE_EXHAUSTED", retry_delay="15s")
+        self.assertFalse(is_daily_quota_error(exc))
+
+    def test_string_status_resource_exhausted_maps_to_429(self) -> None:
+        exc = _FakeAPIError("RESOURCE_EXHAUSTED", "busy", status="RESOURCE_EXHAUSTED")
+        self.assertEqual(_error_code(exc), 429)

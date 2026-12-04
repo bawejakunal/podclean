@@ -8,6 +8,10 @@ from pathlib import Path
 from unittest import TestCase
 
 from podclean.config import (
+    DEFAULT_CHUNK_DURATION_MINUTES,
+    DEFAULT_CHUNK_OVERLAP_MINUTES,
+    DEFAULT_DETECT_CHUNK_THRESHOLD_MINUTES,
+    DEFAULT_DETECT_CHUNK_THRESHOLD_TOKENS,
     PODCLEAN_ENV_VAR,
     Config,
     dotenv_search_paths,
@@ -167,6 +171,10 @@ class LlmConfigTest(TestCase):
             "SNAP_WINDOW_SECONDS",
             "FADE_IN_MS",
             "FADE_OUT_MS",
+            "DETECT_CHUNK_THRESHOLD_MINUTES",
+            "DETECT_CHUNK_THRESHOLD_TOKENS",
+            "CHUNK_DURATION_MINUTES",
+            "CHUNK_OVERLAP_MINUTES",
         )
         self._saved = {key: os.environ[key] for key in self._keys if key in os.environ}
         for key in self._keys:
@@ -189,6 +197,20 @@ class LlmConfigTest(TestCase):
         self.assertEqual(cfg.crossfade_ms, 80)
         self.assertEqual(cfg.snap_window_seconds, 1.0)
         self.assertTrue(cfg.word_timestamps)
+        self.assertEqual(
+            cfg.detect_chunk_threshold_minutes,
+            DEFAULT_DETECT_CHUNK_THRESHOLD_MINUTES,
+        )
+        self.assertEqual(DEFAULT_DETECT_CHUNK_THRESHOLD_MINUTES, 180.0)
+        self.assertEqual(
+            cfg.detect_chunk_threshold_tokens,
+            DEFAULT_DETECT_CHUNK_THRESHOLD_TOKENS,
+        )
+        self.assertEqual(DEFAULT_DETECT_CHUNK_THRESHOLD_TOKENS, 200_000)
+        self.assertEqual(cfg.chunk_duration_minutes, DEFAULT_CHUNK_DURATION_MINUTES)
+        self.assertEqual(DEFAULT_CHUNK_DURATION_MINUTES, 15)
+        self.assertEqual(cfg.chunk_overlap_minutes, DEFAULT_CHUNK_OVERLAP_MINUTES)
+        self.assertEqual(DEFAULT_CHUNK_OVERLAP_MINUTES, 1)
 
     def test_env_overrides_model_and_thinking(self) -> None:
         os.environ["LLM_MODEL"] = "gemini-3.8-flash"
@@ -196,12 +218,20 @@ class LlmConfigTest(TestCase):
         os.environ["LLM_THINKING_LEVEL"] = "high"
         os.environ["LLM_TEMPERATURE"] = "0.2"
         os.environ["PODCLEAN_RETENTION_DAYS"] = "7"
+        os.environ["DETECT_CHUNK_THRESHOLD_MINUTES"] = "90"
+        os.environ["DETECT_CHUNK_THRESHOLD_TOKENS"] = "50000"
+        os.environ["CHUNK_DURATION_MINUTES"] = "20"
+        os.environ["CHUNK_OVERLAP_MINUTES"] = "2"
         cfg = Config(gemini_api_key="k")
         self.assertEqual(cfg.llm_model, "gemini-3.8-flash")
         self.assertEqual(cfg.llm_fallback_model, "gemini-3.6-flash")
         self.assertEqual(cfg.llm_thinking_level, "high")
         self.assertEqual(cfg.llm_temperature, 0.2)
         self.assertEqual(cfg.retention_days, 7)
+        self.assertEqual(cfg.detect_chunk_threshold_minutes, 90.0)
+        self.assertEqual(cfg.detect_chunk_threshold_tokens, 50_000)
+        self.assertEqual(cfg.chunk_duration_minutes, 20)
+        self.assertEqual(cfg.chunk_overlap_minutes, 2)
 
     def test_invalid_temperature_is_reported_by_validate(self) -> None:
         os.environ["LLM_TEMPERATURE"] = "medium"
@@ -214,3 +244,14 @@ class LlmConfigTest(TestCase):
         cfg = Config(gemini_api_key="k")
         self.assertEqual(cfg.retention_days, -1)
         self.assertFalse(any("RETENTION" in err for err in cfg.validate()))
+
+    def test_invalid_chunk_settings_are_reported_by_validate(self) -> None:
+        cfg = Config(
+            gemini_api_key="k",
+            detect_chunk_threshold_minutes=-1,
+            chunk_duration_minutes=15,
+            chunk_overlap_minutes=15,
+        )
+        errors = cfg.validate()
+        self.assertTrue(any("DETECT_CHUNK_THRESHOLD_MINUTES" in err for err in errors))
+        self.assertTrue(any("CHUNK_OVERLAP_MINUTES" in err for err in errors))

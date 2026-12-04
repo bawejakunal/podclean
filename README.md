@@ -11,9 +11,16 @@ Audio File → Transcribe (Whisper) → Detect Ads (Gemini AI) → Remove & Expo
 ```
 
 1. **Transcribe** — Uses [mlx-whisper](https://github.com/ml-explore/mlx-examples/tree/main/whisper) on Apple Silicon or [faster-whisper](https://github.com/SYSTRAN/faster-whisper) elsewhere to generate a timestamped transcript with word-level precision
-2. **Detect** — Sends a numbered transcript (each line has an ID plus start **and** end time) to Google Gemini. The model returns line IDs, not free-form seconds. A follow-up call then picks the first and last ad *word* on those lines (so a line that contains both the ad and the show is cut at the word, not the line). Invalid replies fall back to the line bounds
+2. **Detect** — Sends the numbered transcript (each line has an ID plus start **and** end time) to Google Gemini in **one call** for a typical episode. The model returns line IDs, not free-form seconds. A follow-up verify call reviews those IDs, then one call per ad picks the first and last ad *word* (so a line that contains both the ad and the show is cut at the word, not the line). Invalid replies fall back to the line bounds. Very long episodes (over about 3 hours, or a large token estimate) split into overlapping windows as a fallback
 3. **Remove** — Snaps each cut to the nearest quiet gap within about ±1s without entering a neighboring non-ad word, then joins the kept audio with a short crossfade (default 80 ms, no extra padding). Invalid regions (inverted, out of range, NaN) are dropped with a warning and never applied silently
 4. **Export** — Outputs a clean MP3 file ready to listen to
+
+Gemini's free tier allows 20 requests per day per model. With verify and word-edge calls on, a typical episode now uses **one detect call** plus one verify call plus one edge call per ad. Detect only splits into overlapping windows when the episode is longer than `DETECT_CHUNK_THRESHOLD_MINUTES` (default 3 hours) or the formatted transcript is estimated over `DETECT_CHUNK_THRESHOLD_TOKENS`.
+
+| Episode | Ads | Detect + verify + edges (before → after) |
+|---------|-----|------------------------------------------|
+| 25 minutes | 3 | 2+1+3 = **6** → 1+1+3 = **5** |
+| 2 hours | 6 | ~8+1+6 = **15** → 1+1+6 = **8** |
 
 ## Quick Start
 
@@ -195,6 +202,10 @@ See [Configuration](#configuration) above for where these files are read from (`
 | `LLM_FALLBACK_MODEL` | Fallback model after 429/503 retries | `gemini-3.8-flash` |
 | `LLM_THINKING_LEVEL` | Thinking level (`medium` on the default model) | `medium` |
 | `LLM_TEMPERATURE` | Sampling temperature (optional; omitted on Gemini 3 and 4 unless set) | unset |
+| `DETECT_CHUNK_THRESHOLD_MINUTES` | Detect sends the whole transcript until the episode is longer than this. `0` restores always-chunking | `180` |
+| `DETECT_CHUNK_THRESHOLD_TOKENS` | Also chunk if the formatted transcript is estimated over this many tokens (`chars/4`). `0` disables the token gate | `200000` |
+| `CHUNK_DURATION_MINUTES` | Window size when chunking *does* run | `15` |
+| `CHUNK_OVERLAP_MINUTES` | Overlap between those windows | `1` |
 | `PODCLEAN_RUNS_DIR` | Per-run artifact folder | `~/.podclean/runs` |
 | `PODCLEAN_RETENTION_DAYS` | How long to keep run artifacts (negative disables pruning) | `14` |
 | `PODCLEAN_METRICS_PATH` | Append-only JSONL of per-run metrics | `~/.podclean/metrics.jsonl` |
@@ -217,7 +228,7 @@ Switching backends also switches the model and device defaults, so a machine con
 
 The default detection and verify model is **Gemini 4 Hydrogen** (`gemini-4-hydrogen`). Google recommends it for new projects. Checked on 3 Dec 2026 against [Google's models page](https://ai.google.dev/gemini-api/docs/models) and the [Hydrogen model page](https://ai.google.dev/gemini-api/docs/models/gemini-4-hydrogen). It is a stable id, not a preview and not a `*-latest` alias. Gemini 4 has no Flash model.
 
-The fallback after 429/503 retries is `gemini-3.8-flash`, the newest stable Flash that is still served as itself. PodClean sends JSON schema output and `thinking_level` (default `medium`, which Hydrogen accepts; `xhigh` is also valid there) and omits temperature unless you set `LLM_TEMPERATURE`. Hydrogen's own default thinking level is `high`; PodClean still sends `medium` unless you override it. `minimal` is not valid on Hydrogen or on 3.8 Flash; PodClean moves it to `low`. On the 3.8 fallback, `xhigh` is moved to `high`.
+The fallback after 429/503 retries is `gemini-3.8-flash`, the newest stable Flash that is still served as itself. Daily-quota 429s (free tier is 20 requests/day per model) skip further retries on that model and move to the fallback immediately, or fail with a clear error if both models are exhausted. Brief per-minute 429s still retry with backoff. PodClean sends JSON schema output and `thinking_level` (default `medium`, which Hydrogen accepts; `xhigh` is also valid there) and omits temperature unless you set `LLM_TEMPERATURE`. Hydrogen's own default thinking level is `high`; PodClean still sends `medium` unless you override it. `minimal` is not valid on Hydrogen or on 3.8 Flash; PodClean moves it to `low`. On the 3.8 fallback, `xhigh` is moved to `high`.
 
 `gemini-2.5-flash` auto-routes to `gemini-3.5-flash-lite`. `gemini-3.5-flash` auto-routes to `gemini-3.6-flash`. `gemini-3.7-flash` auto-routes to `gemini-3.8-flash`. Do not pin those routed ids.
 
@@ -229,7 +240,7 @@ Every `file` / `feed` run writes a folder under `~/.podclean/runs/<timestamp>_<s
 
 - `transcript.json` — Whisper output with word timestamps
 - `llm/` — raw request, raw response, model name, `model_version`, token usage
-- `stages/` — regions after each pipeline stage (chunk, merge, verify, filter, word-edges, final)
+- `stages/` — regions after each pipeline stage (detect or chunk-N, merge, verify, filter, word-edges, final)
 - `decisions.jsonl` — keep / repair / drop decisions
 - `metrics.json` — copied as one line onto `~/.podclean/metrics.jsonl`
 
