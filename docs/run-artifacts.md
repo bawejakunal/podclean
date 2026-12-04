@@ -15,12 +15,16 @@ Every `podclean file` / `podclean feed` invocation creates a folder:
     verify-request.txt
     verify-response.txt
     verify-meta.json
+    edge-1-request.txt
+    edge-1-response.txt
+    edge-1-meta.json
   stages/
     chunk-1.json
     chunk-candidates.json
     merged.json
     verified.json
     filtered.json
+    word-edges.json
     final.json
 ```
 
@@ -40,7 +44,7 @@ The LLM never emits free-form seconds. Each transcript line is printed as:
 [#41 02:37.2–02:41.0] this episode is brought to you by Acme
 ```
 
-Detection returns `first_id` / `last_id`. Code maps those IDs to word-bounded start/end times. The verify pass may only `accept`, `reject`, or `adjust` by ID (plus optional `missed` recoveries).
+Detection returns `first_id` / `last_id`. A second call then returns `first_word_id` / `last_word_id` for the words on those lines (plus a few neighbors). Code maps those indexes to word start/end times. An invalid word reply keeps the line bounds. The verify pass may only `accept`, `reject`, or `adjust` by line ID (plus optional `missed` recoveries). The cutter then snaps each edge to a nearby silence gap (`SNAP_WINDOW_SECONDS`, default 1) and joins with `CROSSFADE_MS` (default 80). `BUFFER_SECONDS` defaults to 0.
 
 Invalid regions (`start >= end`, out of range, NaN) are dropped with a warning and never reach the cutter.
 
@@ -55,5 +59,10 @@ Invalid regions (`start >= end`, out of range, NaN) are dropped with a warning a
 | `PODCLEAN_RUNS_DIR` | `~/.podclean/runs` | Artifact root |
 | `PODCLEAN_RETENTION_DAYS` | `14` | Age after which run folders are deleted (negative disables pruning) |
 | `PODCLEAN_METRICS_PATH` | `~/.podclean/metrics.jsonl` | Append-only metrics |
+| `BUFFER_SECONDS` | `0` | Extra pad around each ad after the word edges |
+| `SNAP_WINDOW_SECONDS` | `1` | Max move when snapping a cut to silence |
+| `SNAP_SILENCE_DBFS` | `-40` | RMS level treated as a gap |
+| `CROSSFADE_MS` | `80` | Crossfade at each splice |
+| `FADE_IN_MS` / `FADE_OUT_MS` | `0` | Fades at the cleaned file's ends |
 
 After `uv tool install` / `uv tool upgrade podclean`, copy any new keys from `.env.example` into `~/.config/podclean/.env`. Existing `GEMINI_API_KEY` and Whisper settings keep working; no flag changes are required for daily `podclean feed … --upload --cleanup` routines.

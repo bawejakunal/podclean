@@ -6,10 +6,10 @@ Notes for coding agents working in this repo. User-facing setup lives in the REA
 
 PodClean is a Python 3.11+ CLI (`podclean`) that removes spoken podcast ads:
 
-1. Transcribe with mlx-whisper (Apple Silicon) or faster-whisper (elsewhere). Word timestamps are required.
+1. Transcribe with mlx-whisper (Apple Silicon) or faster-whisper (elsewhere). Word timestamps stay on and are stored on each segment.
 2. Detect ads with Gemini over chunked transcript lines.
-3. Verify, then merge.
-4. Cut with pydub (crossfade) and export.
+3. Verify, then refine each region to the first and last ad word.
+4. Cut with pydub. Snap each edge to a nearby silence gap, then join with a short crossfade.
 
 The command is installed on `PATH` with `uv tool install` / `pipx`. Daily routines call the existing `file` and `feed` flags, including `--upload` and `--cleanup`. Keep that CLI backward compatible. New behavior belongs behind existing flags, env vars, or optional new flags with defaults that match today's behavior.
 
@@ -26,6 +26,8 @@ PYTHONPATH=. python -m unittest discover -s tests
 Prompts and format tables are Python modules (`detector.py`, `formats.py`). A wheel must not depend on extra package-data files.
 
 ## Detection contract
+
+After line IDs are chosen, one more call (`podclean/edges.py`) shows the words on those lines plus a few neighbors, each with a stable word index. The model returns `first_word_id` / `last_word_id` only. Cut start is that word's start; cut end is that word's end. An invalid reply keeps the line bounds. The model still must not emit raw seconds.
 
 The model sees numbered lines with **start and end** times:
 
@@ -47,7 +49,9 @@ The verify pass may only `accept`, `reject`, or `adjust` by ID, plus optional `m
 
 Invalid regions never reach the cutter silently. `sanitize_regions` drops NaN, `start >= end`, and unusable out-of-range spans, and warns. Do not swap inverted times; those pairs are not trustworthy.
 
-`AdDetector` applies `buffer_seconds` once, as endpoint padding. `AudioProcessor._merge_ad_regions` uses the same buffer only as adjacency slack when merging neighbors. Do not pad again there.
+`BUFFER_SECONDS` defaults to `0`. `AdDetector` applies it once, as endpoint padding, after the word-edge step. `AudioProcessor._merge_ad_regions` uses the same value only as adjacency slack. Do not pad again there.
+
+`AudioProcessor` then snaps each edge to the nearest low-energy frame (default −40 dBFS) inside about ±`SNAP_WINDOW_SECONDS` (default 1). The search stops at the neighboring non-ad word and does not land inside a word. Splices use `CROSSFADE_MS` (default 80). `FADE_IN_MS` and `FADE_OUT_MS` default to 0; they fade the file ends, not the joins.
 
 An inverted region must not clamp to EOF and then append the last ~1s. `tests/test_processor.py` covers that on synthetic audio.
 
@@ -74,7 +78,8 @@ Each `file` / `feed` run writes `~/.podclean/runs/<id>/` (`runlog.py`): transcri
 | `podclean/cli.py` | Click commands, pipeline, cleanup |
 | `podclean/config.py` | Env and `.env` layering |
 | `podclean/transcriber.py`, `whisper_backend.py` | Backend selection |
-| `podclean/detector.py` | Prompts, chunking, verify |
+| `podclean/detector.py` | Prompts, chunking, verify, word-edge call |
+| `podclean/edges.py` | Word-index refinement and silence snap |
 | `podclean/gemini.py` | SDK client, schema, retries |
 | `podclean/transcript.py` | Line IDs and time mapping |
 | `podclean/regions.py` | Validation and merge |

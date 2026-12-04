@@ -157,10 +157,12 @@ class Config:
     # --- Audio Processing ---
     output_format: str = "mp3"
     output_bitrate: str = "192k"
-    crossfade_ms: int = 300
-    fade_in_ms: int = 150
-    fade_out_ms: int = 150
-    buffer_seconds: float = 0.5  # buffer before/after ad cuts
+    crossfade_ms: int = 80
+    fade_in_ms: int = 0
+    fade_out_ms: int = 0
+    buffer_seconds: float = 0.0  # extra pad before/after ad cuts; 0 uses word edges
+    snap_window_seconds: float = 1.0
+    snap_silence_dbfs: float = -40.0
 
     # --- Cloud / Notifications ---
     aws_access_key_id: str = ""
@@ -195,6 +197,21 @@ class Config:
         crossfade_env = os.getenv("CROSSFADE_MS")
         if crossfade_env:
             self.crossfade_ms = int(crossfade_env)
+        fade_in_env = os.getenv("FADE_IN_MS")
+        if fade_in_env:
+            self.fade_in_ms = int(fade_in_env)
+        fade_out_env = os.getenv("FADE_OUT_MS")
+        if fade_out_env:
+            self.fade_out_ms = int(fade_out_env)
+        buffer_env = os.getenv("BUFFER_SECONDS")
+        if buffer_env:
+            self.buffer_seconds = float(buffer_env)
+        snap_env = os.getenv("SNAP_WINDOW_SECONDS")
+        if snap_env:
+            self.snap_window_seconds = float(snap_env)
+        silence_env = os.getenv("SNAP_SILENCE_DBFS")
+        if silence_env:
+            self.snap_silence_dbfs = float(silence_env)
 
         runs_dir_env = (os.getenv("PODCLEAN_RUNS_DIR") or "").strip()
         if runs_dir_env:
@@ -250,6 +267,12 @@ class Config:
                 f"Invalid LLM_TEMPERATURE={self._llm_temperature_error!r}. "
                 "Use a number between 0 and 2."
             )
+        if self.crossfade_ms < 0:
+            errors.append("CROSSFADE_MS must be >= 0.")
+        if self.buffer_seconds < 0:
+            errors.append("BUFFER_SECONDS must be >= 0.")
+        if self.snap_window_seconds < 0:
+            errors.append("SNAP_WINDOW_SECONDS must be >= 0.")
         if self.min_ad_seconds < 0:
             errors.append("MIN_AD_SECONDS must be >= 0.")
         if self.max_ad_seconds <= 0:

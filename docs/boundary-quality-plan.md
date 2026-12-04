@@ -1,6 +1,6 @@
 # PodClean ad-boundary quality: investigation and plan
 
-Status: research and planning. PRs 1–3 from section 7 (validation + artifacts, model config, ID-based protocol) are implemented in the tree; later PRs (eval harness, transcription A/B, edge refinement) are not. The default detection and verify model in that tree is now `gemini-4-hydrogen` (fallback `gemini-3.8-flash`).
+Status: research and planning. PRs 1–3 from section 7 (validation + artifacts, model config, ID-based protocol) are implemented in the tree, and so is the word-edge pass: after line IDs, a second call picks the first and last ad word, cuts snap to a nearby silence gap, padding defaults to 0, and the splice crossfade defaults to 80 ms. The eval harness and transcription A/B are not in this tree. The default detection and verify model is `gemini-4-hydrogen` (fallback `gemini-3.8-flash`).
 Written: Thu Dec 3, 2026, Pacific time. Scratch artifacts (transcripts, clips) were in `/workspace/podclean-boundary/` (not in the repo).
 
 Conventions: **[Fact]** is backed by a file, a log line or a measurement I ran. **[Hypothesis]** is not proven. Log citations are `/tmp/<file>:<line>`.

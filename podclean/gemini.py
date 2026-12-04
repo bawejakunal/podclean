@@ -110,6 +110,21 @@ VERIFY_RESPONSE_SCHEMA: dict[str, Any] = {
     "required": ["reviews"],
 }
 
+EDGE_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "first_word_id": {
+            "type": "integer",
+            "description": "ID of the first word that is part of the ad",
+        },
+        "last_word_id": {
+            "type": "integer",
+            "description": "ID of the last word that is part of the ad",
+        },
+    },
+    "required": ["first_word_id", "last_word_id"],
+}
+
 _MODEL_VERSION_RE = re.compile(r"gemini-(\d+)(?:\.(\d+))?", re.IGNORECASE)
 
 

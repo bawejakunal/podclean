@@ -16,8 +16,15 @@ from typing import Any
 from rich.console import Console
 
 from podclean.config import Config, get_config
+from podclean.edges import (
+    EDGE_PROMPT,
+    WordIndex,
+    apply_word_refinement,
+    format_word_window,
+)
 from podclean.gemini import (
     DETECTION_RESPONSE_SCHEMA,
+    EDGE_RESPONSE_SCHEMA,
     VERIFY_RESPONSE_SCHEMA,
     GeminiClient,
     GeminiResult,
@@ -263,7 +270,8 @@ class AdDetector:
         5. Merge overlapping detections across chunks.
         6. (Optional) Verify: accept / reject / adjust by ID only.
         7. Apply confidence-threshold filter and length bounds.
-        8. Add buffer padding for cleaner cuts.
+        8. Refine each edge to the first and last ad word.
+        9. Add buffer padding (default 0) for any extra margin.
         """
         if not segments:
             return []
@@ -369,7 +377,11 @@ class AdDetector:
         )
         self._record_decisions(length_decisions)
 
-        padded = self._apply_buffer(bounded, total_duration)
+        refined = self._refine_word_edges(index, bounded)
+        if self._run_log is not None:
+            self._run_log.save_stage("word-edges", refined)
+
+        padded = self._apply_buffer(refined, total_duration)
         padded, pad_decisions = sanitize_regions(
             padded,
             total_duration,
@@ -549,9 +561,49 @@ class AdDetector:
                     transcript_excerpt=r.transcript_excerpt,
                     first_id=r.first_id,
                     last_id=r.last_id,
+                    first_word_id=r.first_word_id,
+                    last_word_id=r.last_word_id,
+                    start_snap_lo=r.start_snap_lo,
+                    start_snap_hi=r.start_snap_hi,
+                    end_snap_lo=r.end_snap_lo,
+                    end_snap_hi=r.end_snap_hi,
                 )
             )
         return merge_regions(buffered)
+
+    def _refine_word_edges(
+        self, index: TranscriptIndex, regions: list[AdRegion]
+    ) -> list[AdRegion]:
+        """Ask Gemini for the first and last ad word inside each region."""
+        words = WordIndex(index.segments)
+        refined: list[AdRegion] = []
+        for idx, region in enumerate(regions, 1):
+            window = words.window_for_lines(region.first_id, region.last_id)
+            if not window:
+                refined.append(region)
+                continue
+            prompt = (
+                f"{EDGE_PROMPT}\n\n"
+                f"--- WORDS ---\n{format_word_window(window)}\n--- END ---"
+            )
+            raw = self._call_gemini(
+                prompt,
+                schema=EDGE_RESPONSE_SCHEMA,
+                call_name=f"edge-{idx}",
+            )
+            updated, decision = apply_word_refinement(
+                raw,
+                region,
+                window,
+                words,
+                snap_window=self._cfg.snap_window_seconds,
+            )
+            self._record_decisions([decision])
+            if updated.end <= updated.start:
+                refined.append(region)
+            else:
+                refined.append(updated)
+        return refined
 
     @staticmethod
     def _parse_regions(raw_text: str) -> list[AdRegion]:

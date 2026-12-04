@@ -454,7 +454,8 @@ class IdPipelineTest(TestCase):
                             },
                         ]
                     }
-                )
+                ),
+                json.dumps({"first_word_id": 1, "last_word_id": 2}),
             ]
         )
         detector = AdDetector(config=cfg, client=fake)
@@ -464,7 +465,9 @@ class IdPipelineTest(TestCase):
         self.assertAlmostEqual(regions[0].start, 10.2)
         self.assertAlmostEqual(regions[0].end, 19.5)
         self.assertEqual(fake.calls[0]["call_name"], "chunk-1")
+        self.assertEqual(fake.calls[1]["call_name"], "edge-1")
         self.assertIn("[#2 ", fake.calls[0]["prompt"])
+        self.assertIn("[w1 ", fake.calls[1]["prompt"])
 
     def test_chunk_overlap_merges_touching_id_regions(self) -> None:
         # 16 minutes of 30 s segments → two 15 min chunks with a 1 min overlap.

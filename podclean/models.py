@@ -70,6 +70,15 @@ class TranscriptSegment:
         return f"Segment({self.start:.1f}s–{self.end:.1f}s, {preview!r})"
 
 
+def _optional_float(value: object) -> float | None:
+    if value is None:
+        return None
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+
+
 @dataclass
 class AdRegion:
     """A detected advertisement region in the audio."""
@@ -81,6 +90,13 @@ class AdRegion:
     transcript_excerpt: str = ""
     first_id: int | None = None  # inclusive transcript line ID
     last_id: int | None = None  # inclusive transcript line ID
+    first_word_id: int | None = None
+    last_word_id: int | None = None
+    # Legal silence-snap interval for each edge. None means "use ±window".
+    start_snap_lo: float | None = None
+    start_snap_hi: float | None = None
+    end_snap_lo: float | None = None
+    end_snap_hi: float | None = None
 
     @property
     def duration(self) -> float:
@@ -92,6 +108,7 @@ class AdRegion:
 
     def merge(self, other: AdRegion) -> AdRegion:
         """Merge two overlapping regions into one."""
+        earlier, later = (self, other) if self.start <= other.start else (other, self)
         first_ids = [i for i in (self.first_id, other.first_id) if i is not None]
         last_ids = [i for i in (self.last_id, other.last_id) if i is not None]
         return AdRegion(
@@ -102,6 +119,12 @@ class AdRegion:
             transcript_excerpt=self.transcript_excerpt or other.transcript_excerpt,
             first_id=min(first_ids) if first_ids else None,
             last_id=max(last_ids) if last_ids else None,
+            first_word_id=earlier.first_word_id,
+            last_word_id=later.last_word_id,
+            start_snap_lo=earlier.start_snap_lo,
+            start_snap_hi=earlier.start_snap_hi,
+            end_snap_lo=later.end_snap_lo,
+            end_snap_hi=later.end_snap_hi,
         )
 
     def to_dict(self) -> dict:
@@ -113,6 +136,12 @@ class AdRegion:
             "transcript_excerpt": self.transcript_excerpt,
             "first_id": self.first_id,
             "last_id": self.last_id,
+            "first_word_id": self.first_word_id,
+            "last_word_id": self.last_word_id,
+            "start_snap_lo": self.start_snap_lo,
+            "start_snap_hi": self.start_snap_hi,
+            "end_snap_lo": self.end_snap_lo,
+            "end_snap_hi": self.end_snap_hi,
             "duration": self.duration,
         }
 
@@ -126,6 +155,12 @@ class AdRegion:
             transcript_excerpt=str(data.get("transcript_excerpt", "")),
             first_id=data.get("first_id"),
             last_id=data.get("last_id"),
+            first_word_id=data.get("first_word_id"),
+            last_word_id=data.get("last_word_id"),
+            start_snap_lo=_optional_float(data.get("start_snap_lo")),
+            start_snap_hi=_optional_float(data.get("start_snap_hi")),
+            end_snap_lo=_optional_float(data.get("end_snap_lo")),
+            end_snap_hi=_optional_float(data.get("end_snap_hi")),
         )
 
     def __repr__(self) -> str:

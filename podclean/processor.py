@@ -14,6 +14,7 @@ from pydub import AudioSegment
 from rich.console import Console
 
 from podclean.config import Config, get_config
+from podclean.edges import snap_regions
 from podclean.models import AdRegion, ProcessingResult
 from podclean.regions import sanitize_regions
 from podclean.timing import fmt_duration
@@ -177,18 +178,24 @@ class AudioProcessor:
         merged = _merge_ad_regions(
             ad_regions, self._cfg.buffer_seconds, original_duration_s
         )
-        console.print(
-            f"[bold blue]Removing[/] {len(merged)} ad region(s) "
-            f"({len(ad_regions)} raw → {len(merged)} merged)"
+        snapped = snap_regions(
+            audio,
+            merged,
+            radius_s=self._cfg.snap_window_seconds,
+            silence_dbfs=self._cfg.snap_silence_dbfs,
         )
-        for i, r in enumerate(merged, 1):
+        console.print(
+            f"[bold blue]Removing[/] {len(snapped)} ad region(s) "
+            f"({len(ad_regions)} raw → {len(snapped)} merged)"
+        )
+        for i, r in enumerate(snapped, 1):
             console.print(
                 f"  {i}. {_fmt_time(r.start)}–{_fmt_time(r.end)} "
                 f"({r.duration:.0f}s) — {r.reason}"
             )
 
         # -- Extract non-ad segments ---------------------------------------
-        segments = self._extract_segments(audio, merged)
+        segments = self._extract_segments(audio, snapped)
 
         if not segments:
             console.print(
@@ -220,8 +227,8 @@ class AudioProcessor:
         return ProcessingResult(
             original_duration=original_duration_s,
             cleaned_duration=cleaned_duration_s,
-            ads_removed=len(merged),
-            ad_regions=merged,
+            ads_removed=len(snapped),
+            ad_regions=snapped,
             output_path=str(resolved),
         )
 
@@ -270,7 +277,13 @@ class AudioProcessor:
         merged = _merge_ad_regions(
             ad_regions, self._cfg.buffer_seconds, original_duration_s
         )
-        total_ad_duration = sum(r.duration for r in merged)
+        snapped = snap_regions(
+            audio,
+            merged,
+            radius_s=self._cfg.snap_window_seconds,
+            silence_dbfs=self._cfg.snap_silence_dbfs,
+        )
+        total_ad_duration = sum(r.duration for r in snapped)
         cleaned_duration_s = max(original_duration_s - total_ad_duration, 0.0)
 
         resolved = _resolve_output_path(
@@ -279,12 +292,12 @@ class AudioProcessor:
 
         console.print("[bold cyan]Preview[/] (no audio will be written)")
         console.print(f"  Original duration : {_fmt_time(original_duration_s)}")
-        console.print(f"  Ads to remove     : {len(merged)}")
+        console.print(f"  Ads to remove     : {len(snapped)}")
         console.print(f"  Ad time           : {_fmt_time(total_ad_duration)}")
         console.print(f"  Cleaned duration  : ~{_fmt_time(cleaned_duration_s)}")
         console.print(f"  Output path       : {resolved}")
 
-        for i, r in enumerate(merged, 1):
+        for i, r in enumerate(snapped, 1):
             console.print(
                 f"  {i}. {_fmt_time(r.start)}–{_fmt_time(r.end)} "
                 f"({r.duration:.0f}s) — {r.reason}"
@@ -293,8 +306,8 @@ class AudioProcessor:
         return ProcessingResult(
             original_duration=original_duration_s,
             cleaned_duration=cleaned_duration_s,
-            ads_removed=len(merged),
-            ad_regions=merged,
+            ads_removed=len(snapped),
+            ad_regions=snapped,
             output_path=str(resolved),
         )
 

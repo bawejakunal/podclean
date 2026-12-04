@@ -162,6 +162,11 @@ class LlmConfigTest(TestCase):
             "LLM_TEMPERATURE",
             "LLM_THINKING_LEVEL",
             "PODCLEAN_RETENTION_DAYS",
+            "BUFFER_SECONDS",
+            "CROSSFADE_MS",
+            "SNAP_WINDOW_SECONDS",
+            "FADE_IN_MS",
+            "FADE_OUT_MS",
         )
         self._saved = {key: os.environ[key] for key in self._keys if key in os.environ}
         for key in self._keys:
@@ -180,6 +185,10 @@ class LlmConfigTest(TestCase):
         self.assertEqual(DEFAULT_LLM_FALLBACK_MODEL, "gemini-3.8-flash")
         self.assertEqual(cfg.llm_thinking_level, "medium")
         self.assertEqual(cfg.retention_days, 14)
+        self.assertEqual(cfg.buffer_seconds, 0.0)
+        self.assertEqual(cfg.crossfade_ms, 80)
+        self.assertEqual(cfg.snap_window_seconds, 1.0)
+        self.assertTrue(cfg.word_timestamps)
 
     def test_env_overrides_model_and_thinking(self) -> None:
         os.environ["LLM_MODEL"] = "gemini-3.8-flash"

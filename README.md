@@ -11,8 +11,8 @@ Audio File → Transcribe (Whisper) → Detect Ads (Gemini AI) → Remove & Expo
 ```
 
 1. **Transcribe** — Uses [mlx-whisper](https://github.com/ml-explore/mlx-examples/tree/main/whisper) on Apple Silicon or [faster-whisper](https://github.com/SYSTRAN/faster-whisper) elsewhere to generate a timestamped transcript with word-level precision
-2. **Detect** — Sends a numbered transcript (each line has an ID plus start **and** end time) to Google Gemini. The model returns line IDs, not free-form seconds; PodClean maps IDs back to word timestamps, then verifies with accept / reject / adjust-by-ID
-3. **Remove** — Cuts the ad segments from the audio using [pydub](https://github.com/jiaaro/pydub) with smooth crossfade transitions. Invalid regions (inverted, out of range, NaN) are dropped with a warning and never applied silently
+2. **Detect** — Sends a numbered transcript (each line has an ID plus start **and** end time) to Google Gemini. The model returns line IDs, not free-form seconds. A follow-up call then picks the first and last ad *word* on those lines (so a line that contains both the ad and the show is cut at the word, not the line). Invalid replies fall back to the line bounds
+3. **Remove** — Snaps each cut to the nearest quiet gap within about ±1s without entering a neighboring non-ad word, then joins the kept audio with a short crossfade (default 80 ms, no extra padding). Invalid regions (inverted, out of range, NaN) are dropped with a warning and never applied silently
 4. **Export** — Outputs a clean MP3 file ready to listen to
 
 ## Quick Start
@@ -204,7 +204,12 @@ See [Configuration](#configuration) above for where these files are read from (`
 | `WHISPER_COMPUTE_TYPE` | faster-whisper compute type | `int8` |
 | `OUTPUT_FORMAT` | Output format (mp3/wav/m4a) | `mp3` |
 | `OUTPUT_BITRATE` | Output audio bitrate | `192k` |
-| `CROSSFADE_MS` | Crossfade duration between cuts | `300` |
+| `BUFFER_SECONDS` | Extra pad before and after each ad (0 uses the word edges) | `0` |
+| `SNAP_WINDOW_SECONDS` | How far a cut may move to reach silence | `1` |
+| `SNAP_SILENCE_DBFS` | Level treated as silence when snapping | `-40` |
+| `CROSSFADE_MS` | Crossfade duration between cuts | `80` |
+| `FADE_IN_MS` | Fade at the start of the cleaned file | `0` |
+| `FADE_OUT_MS` | Fade at the end of the cleaned file | `0` |
 
 Runtime backend selection: `WHISPER_BACKEND` → whichever of `mlx-whisper` / `faster-whisper` is installed (platform default if both) → Darwin → mlx, otherwise faster-whisper. If the chosen backend is missing, the CLI errors with the exact `pip install` command to fix it.
 
@@ -224,7 +229,7 @@ Every `file` / `feed` run writes a folder under `~/.podclean/runs/<timestamp>_<s
 
 - `transcript.json` — Whisper output with word timestamps
 - `llm/` — raw request, raw response, model name, `model_version`, token usage
-- `stages/` — regions after each pipeline stage (chunk, merge, verify, filter, final)
+- `stages/` — regions after each pipeline stage (chunk, merge, verify, filter, word-edges, final)
 - `decisions.jsonl` — keep / repair / drop decisions
 - `metrics.json` — copied as one line onto `~/.podclean/metrics.jsonl`
 
