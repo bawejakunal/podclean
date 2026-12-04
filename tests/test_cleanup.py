@@ -138,6 +138,9 @@ class CleanupCliTest(TestCase):
             output_dir=self.output,
             cache_dir=self.cache,
             models_dir=self.root / "models",
+            runs_dir=self.root / "runs",
+            metrics_path=self.root / "metrics.jsonl",
+            retention_days=14,
         )
         self.runner = CliRunner()
         self.upload_result: tuple[str | None, str | None] = (
@@ -189,7 +192,8 @@ class CleanupCliTest(TestCase):
             result = self.runner.invoke(cli, [command, "--help"])
             self.assertEqual(result.exit_code, 0)
             self.assertIn("--cleanup", result.output)
-            self.assertIn("files this run created", result.output)
+            self.assertIn("this run created", result.output)
+            self.assertIn("--llm-model", result.output)
 
     def test_no_standalone_cleanup_mode(self) -> None:
         self.assertNotEqual(self.runner.invoke(cli, ["--cleanup"]).exit_code, 0)
@@ -204,11 +208,14 @@ class CleanupCliTest(TestCase):
 
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertTrue(source.exists())
-        self.assertFalse((self.root / "episode.json").exists())
+        self.assertTrue((self.root / "episode.json").exists())
         self.assertFalse((self.output / "episode_clean.mp3").exists())
         self.assertTrue(earlier.exists())
         self.assertTrue(state.exists())
-        self.assertIn("Removed 2 file(s)", result.output)
+        self.assertIn("Removed 1 file(s)", result.output)
+        run_dirs = list((self.root / "runs").iterdir())
+        self.assertEqual(len(run_dirs), 1)
+        self.assertTrue((run_dirs[0] / "transcript.json").is_file())
 
     def test_file_cleanup_without_upload_keeps_output(self) -> None:
         source = _write(self.root / "episode.mp3", b"only copy")
@@ -217,7 +224,7 @@ class CleanupCliTest(TestCase):
 
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertTrue((self.output / "episode_clean.mp3").exists())
-        self.assertFalse((self.root / "episode.json").exists())
+        self.assertTrue((self.root / "episode.json").exists())
         self.assertIn("not uploaded", result.output)
 
     def test_file_cleanup_keeps_output_when_upload_fails(self) -> None:
@@ -259,7 +266,7 @@ class CleanupCliTest(TestCase):
         )
 
         self.assertIsInstance(result.exception, RuntimeError)
-        self.assertFalse((self.root / "episode.json").exists())
+        self.assertTrue((self.root / "episode.json").exists())
         self.assertTrue(source.exists())
 
     def test_deletion_error_exits_nonzero(self) -> None:
@@ -299,3 +306,7 @@ class CleanupCliTest(TestCase):
         self.assertEqual(result.exit_code, 0, result.output)
         self.assertFalse((self.output / "Ep_One_clean.mp3").exists())
         self.assertFalse((self.cache / "abc123.mp3").exists())
+        self.assertFalse((self.cache / "abc123.json").exists())
+        run_dirs = list((self.root / "runs").iterdir())
+        self.assertEqual(len(run_dirs), 1)
+        self.assertTrue((run_dirs[0] / "transcript.json").is_file())

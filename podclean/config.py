@@ -10,6 +10,12 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from podclean.formats import OUTPUT_FORMATS
+from podclean.gemini import (
+    DEFAULT_LLM_FALLBACK_MODEL,
+    DEFAULT_LLM_MODEL,
+    DEFAULT_THINKING_LEVEL,
+    normalize_thinking_level,
+)
 from podclean.whisper_backend import (
     BackendName,
     WhisperSettings,
@@ -136,19 +142,27 @@ class Config:
 
     # --- Ad Detection ---
     llm_provider: str = "gemini"  # gemini, ollama, openai
-    llm_model: str = "gemini-2.5-flash"
+    llm_model: str = DEFAULT_LLM_MODEL
+    llm_fallback_model: str = DEFAULT_LLM_FALLBACK_MODEL
+    # None means "unspecified": Gemini 2.5 gets temperature 0; Gemini 3+ omits it.
+    llm_temperature: float | None = None
+    llm_thinking_level: str = DEFAULT_THINKING_LEVEL
     detection_confidence_threshold: float = 0.6
     chunk_duration_minutes: int = 15
     chunk_overlap_minutes: int = 1
     verification_pass: bool = True
+    min_ad_seconds: float = 10.0
+    max_ad_seconds: float = 300.0
 
     # --- Audio Processing ---
     output_format: str = "mp3"
     output_bitrate: str = "192k"
-    crossfade_ms: int = 300
-    fade_in_ms: int = 150
-    fade_out_ms: int = 150
-    buffer_seconds: float = 0.5  # buffer before/after ad cuts
+    crossfade_ms: int = 80
+    fade_in_ms: int = 0
+    fade_out_ms: int = 0
+    buffer_seconds: float = 0.0  # extra pad before/after ad cuts; 0 uses word edges
+    snap_window_seconds: float = 1.0
+    snap_silence_dbfs: float = -40.0
 
     # --- Cloud / Notifications ---
     aws_access_key_id: str = ""
@@ -160,23 +174,54 @@ class Config:
     resend_from_email: str = ""
     email_recipient: str = ""
 
-    # --- Paths ---
+    # --- Paths / retention ---
     cache_dir: Path = field(default_factory=lambda: Path.home() / ".podclean" / "cache")
     output_dir: Path = field(default_factory=lambda: Path.cwd() / "output")
     models_dir: Path = field(
         default_factory=lambda: Path.home() / ".podclean" / "models"
     )
+    runs_dir: Path = field(default_factory=lambda: Path.home() / ".podclean" / "runs")
+    metrics_path: Path = field(
+        default_factory=lambda: Path.home() / ".podclean" / "metrics.jsonl"
+    )
+    retention_days: int = 14
 
     def __post_init__(self) -> None:
         # Load from environment variables (override defaults)
         self.gemini_api_key = os.getenv("GEMINI_API_KEY", self.gemini_api_key)
         self._apply_whisper_settings()
+        self._apply_llm_settings()
         self.output_format = os.getenv("OUTPUT_FORMAT", self.output_format)
         self.output_bitrate = os.getenv("OUTPUT_BITRATE", self.output_bitrate)
 
         crossfade_env = os.getenv("CROSSFADE_MS")
         if crossfade_env:
             self.crossfade_ms = int(crossfade_env)
+        fade_in_env = os.getenv("FADE_IN_MS")
+        if fade_in_env:
+            self.fade_in_ms = int(fade_in_env)
+        fade_out_env = os.getenv("FADE_OUT_MS")
+        if fade_out_env:
+            self.fade_out_ms = int(fade_out_env)
+        buffer_env = os.getenv("BUFFER_SECONDS")
+        if buffer_env:
+            self.buffer_seconds = float(buffer_env)
+        snap_env = os.getenv("SNAP_WINDOW_SECONDS")
+        if snap_env:
+            self.snap_window_seconds = float(snap_env)
+        silence_env = os.getenv("SNAP_SILENCE_DBFS")
+        if silence_env:
+            self.snap_silence_dbfs = float(silence_env)
+
+        runs_dir_env = (os.getenv("PODCLEAN_RUNS_DIR") or "").strip()
+        if runs_dir_env:
+            self.runs_dir = Path(runs_dir_env).expanduser()
+        metrics_env = (os.getenv("PODCLEAN_METRICS_PATH") or "").strip()
+        if metrics_env:
+            self.metrics_path = Path(metrics_env).expanduser()
+        retention_env = os.getenv("PODCLEAN_RETENTION_DAYS")
+        if retention_env:
+            self.retention_days = int(retention_env)
 
         self.aws_access_key_id = os.getenv("AWS_ACCESS_KEY_ID", self.aws_access_key_id)
         self.aws_secret_access_key = os.getenv("AWS_SECRET_ACCESS_KEY", self.aws_secret_access_key)
@@ -191,6 +236,7 @@ class Config:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.models_dir.mkdir(parents=True, exist_ok=True)
+        self.runs_dir.mkdir(parents=True, exist_ok=True)
 
     def validate(self) -> list[str]:
         """Return a list of configuration errors (empty = valid)."""
@@ -215,6 +261,30 @@ class Config:
                 f"Invalid WHISPER_BACKEND={raw_backend!r}. "
                 "Use 'mlx' or 'faster-whisper'."
             )
+
+        if getattr(self, "_llm_temperature_error", None):
+            errors.append(
+                f"Invalid LLM_TEMPERATURE={self._llm_temperature_error!r}. "
+                "Use a number between 0 and 2."
+            )
+        if self.crossfade_ms < 0:
+            errors.append("CROSSFADE_MS must be >= 0.")
+        if self.buffer_seconds < 0:
+            errors.append("BUFFER_SECONDS must be >= 0.")
+        if self.snap_window_seconds < 0:
+            errors.append("SNAP_WINDOW_SECONDS must be >= 0.")
+        if self.min_ad_seconds < 0:
+            errors.append("MIN_AD_SECONDS must be >= 0.")
+        if self.max_ad_seconds <= 0:
+            errors.append("MAX_AD_SECONDS must be > 0.")
+        if self.min_ad_seconds > self.max_ad_seconds:
+            errors.append("MIN_AD_SECONDS cannot exceed MAX_AD_SECONDS.")
+        try:
+            normalize_thinking_level(self.llm_thinking_level)
+        except ValueError as exc:
+            errors.append(str(exc))
+        if self.llm_temperature is not None and not (0.0 <= self.llm_temperature <= 2.0):
+            errors.append("LLM_TEMPERATURE must be between 0 and 2.")
         return errors
 
     def _apply_whisper_settings(self) -> None:
@@ -246,6 +316,31 @@ class Config:
         self.whisper_model = settings.model
         self.whisper_device = settings.device
         self.whisper_compute_type = settings.compute_type
+
+    def _apply_llm_settings(self) -> None:
+        """Fill LLM model / thinking / temperature from the environment."""
+        model = (os.getenv("LLM_MODEL") or "").strip()
+        if model:
+            self.llm_model = model
+        fallback = os.getenv("LLM_FALLBACK_MODEL")
+        if fallback is not None:
+            self.llm_fallback_model = fallback.strip()
+        thinking = (os.getenv("LLM_THINKING_LEVEL") or "").strip()
+        if thinking:
+            self.llm_thinking_level = thinking
+        temp_raw = os.getenv("LLM_TEMPERATURE")
+        self._llm_temperature_error: str | None = None
+        if temp_raw is not None and temp_raw.strip() != "":
+            try:
+                self.llm_temperature = float(temp_raw)
+            except ValueError:
+                self._llm_temperature_error = temp_raw
+        min_ad = os.getenv("MIN_AD_SECONDS")
+        if min_ad:
+            self.min_ad_seconds = float(min_ad)
+        max_ad = os.getenv("MAX_AD_SECONDS")
+        if max_ad:
+            self.max_ad_seconds = float(max_ad)
 
     def whisper_settings_for(self, backend: BackendName) -> WhisperSettings:
         """Return the model/device/compute to use when running *backend*.

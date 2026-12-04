@@ -17,7 +17,8 @@ class RunArtifacts:
     """Files one CLI invocation created; only these are eligible for --cleanup."""
 
     scratch: list[Path] = field(default_factory=list)
-    """Downloads and transcripts; safe to delete once the run is over."""
+    """Large audio this run created (downloads). Transcripts are not listed;
+    they live in the run-artifact folder and survive ``--cleanup``."""
 
     output: Path | None = None
     """Cleaned audio; deleted only after it has been uploaded."""

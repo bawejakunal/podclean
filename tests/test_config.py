@@ -14,6 +14,7 @@ from podclean.config import (
     is_source_checkout,
     load_dotenv_files,
 )
+from podclean.gemini import DEFAULT_LLM_FALLBACK_MODEL, DEFAULT_LLM_MODEL
 
 
 def _write(path: Path, text: str) -> Path:
@@ -150,3 +151,66 @@ class ConfigValidateMessageTest(TestCase):
         finally:
             if saved is not None:
                 os.environ["GEMINI_API_KEY"] = saved
+
+
+class LlmConfigTest(TestCase):
+    def setUp(self) -> None:
+        self._keys = (
+            "GEMINI_API_KEY",
+            "LLM_MODEL",
+            "LLM_FALLBACK_MODEL",
+            "LLM_TEMPERATURE",
+            "LLM_THINKING_LEVEL",
+            "PODCLEAN_RETENTION_DAYS",
+            "BUFFER_SECONDS",
+            "CROSSFADE_MS",
+            "SNAP_WINDOW_SECONDS",
+            "FADE_IN_MS",
+            "FADE_OUT_MS",
+        )
+        self._saved = {key: os.environ[key] for key in self._keys if key in os.environ}
+        for key in self._keys:
+            os.environ.pop(key, None)
+
+    def tearDown(self) -> None:
+        for key in self._keys:
+            os.environ.pop(key, None)
+        os.environ.update(self._saved)
+
+    def test_default_model_is_gemini_4_hydrogen(self) -> None:
+        cfg = Config(gemini_api_key="k")
+        self.assertEqual(cfg.llm_model, DEFAULT_LLM_MODEL)
+        self.assertEqual(DEFAULT_LLM_MODEL, "gemini-4-hydrogen")
+        self.assertEqual(cfg.llm_fallback_model, DEFAULT_LLM_FALLBACK_MODEL)
+        self.assertEqual(DEFAULT_LLM_FALLBACK_MODEL, "gemini-3.8-flash")
+        self.assertEqual(cfg.llm_thinking_level, "medium")
+        self.assertEqual(cfg.retention_days, 14)
+        self.assertEqual(cfg.buffer_seconds, 0.0)
+        self.assertEqual(cfg.crossfade_ms, 80)
+        self.assertEqual(cfg.snap_window_seconds, 1.0)
+        self.assertTrue(cfg.word_timestamps)
+
+    def test_env_overrides_model_and_thinking(self) -> None:
+        os.environ["LLM_MODEL"] = "gemini-3.8-flash"
+        os.environ["LLM_FALLBACK_MODEL"] = "gemini-3.6-flash"
+        os.environ["LLM_THINKING_LEVEL"] = "high"
+        os.environ["LLM_TEMPERATURE"] = "0.2"
+        os.environ["PODCLEAN_RETENTION_DAYS"] = "7"
+        cfg = Config(gemini_api_key="k")
+        self.assertEqual(cfg.llm_model, "gemini-3.8-flash")
+        self.assertEqual(cfg.llm_fallback_model, "gemini-3.6-flash")
+        self.assertEqual(cfg.llm_thinking_level, "high")
+        self.assertEqual(cfg.llm_temperature, 0.2)
+        self.assertEqual(cfg.retention_days, 7)
+
+    def test_invalid_temperature_is_reported_by_validate(self) -> None:
+        os.environ["LLM_TEMPERATURE"] = "medium"
+        cfg = Config(gemini_api_key="k")
+        errors = cfg.validate()
+        self.assertTrue(any("LLM_TEMPERATURE" in err for err in errors))
+
+    def test_negative_retention_is_allowed(self) -> None:
+        os.environ["PODCLEAN_RETENTION_DAYS"] = "-1"
+        cfg = Config(gemini_api_key="k")
+        self.assertEqual(cfg.retention_days, -1)
+        self.assertFalse(any("RETENTION" in err for err in cfg.validate()))

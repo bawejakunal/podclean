@@ -1,16 +1,26 @@
-"""Tests for Gemini ad-detection prompts and timestamp helpers."""
+"""Tests for Gemini ad-detection prompts, ID mapping, and pipeline."""
 
 from __future__ import annotations
 
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import TestCase
 
+from podclean import config as config_mod
+from podclean.config import Config
 from podclean.detector import (
     _DETECTION_SYSTEM_PROMPT,
     _VERIFICATION_SYSTEM_PROMPT,
     AdDetector,
+    apply_verification,
+    parse_detection_payload,
     timestamp_label_to_seconds,
 )
-from podclean.models import TranscriptSegment
+from podclean.gemini import GeminiResult
+from podclean.models import TranscriptSegment, Word
+from podclean.transcript import TranscriptIndex
 
 
 class TimestampLabelToSecondsTest(TestCase):
@@ -63,7 +73,7 @@ class ParseRegionsTest(TestCase):
 
 
 class FormatTranscriptTest(TestCase):
-    def test_lines_use_mmss_labels(self) -> None:
+    def test_lines_use_ids_and_start_and_end_clocks(self) -> None:
         segments = [
             TranscriptSegment(start=724.0, end=728.0, text="brought to you by Acme"),
             TranscriptSegment(start=3728.0, end=3732.0, text="use code KNOWLEDGE"),
@@ -71,7 +81,8 @@ class FormatTranscriptTest(TestCase):
         text = AdDetector._format_transcript(segments)
         self.assertEqual(
             text,
-            "[12:04] brought to you by Acme\n[62:08] use code KNOWLEDGE",
+            "[#1 12:04.0–12:08.0] brought to you by Acme\n"
+            "[#2 1:02:08.0–1:02:12.0] use code KNOWLEDGE",
         )
 
 
@@ -124,22 +135,23 @@ class DetectionPromptGuidanceTest(TestCase):
             "at least ~20–30s",
             "45–120s+",
             "Do not collapse four sponsors",
-            "total seconds",
-            "[MM:SS]",
+            "first_id",
+            "last_id",
+            "[#ID",
             "Acme Widgets",
             "merch store",
             "transcript_excerpt",
-            "Return ONLY a JSON array",
+            '{"ads": [...]}',
         )
         for phrase in required:
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, prompt)
 
-    def test_example_region_uses_seconds_not_minute_copy(self) -> None:
+    def test_example_region_uses_line_ids_not_seconds(self) -> None:
         prompt = _collapsed(_DETECTION_SYSTEM_PROMPT)
-        self.assertIn("start ≈ 724 (12:04)", prompt)
-        self.assertIn("end ≈ 785 (13:05)", prompt)
-        self.assertIn("[17:42] is 1062 seconds, NOT 17", prompt)
+        self.assertIn("first_id=40", prompt)
+        self.assertIn("last_id=47", prompt)
+        self.assertIn("Never convert clocks to seconds", prompt)
 
 
 class VerificationPromptGuidanceTest(TestCase):
@@ -151,12 +163,356 @@ class VerificationPromptGuidanceTest(TestCase):
             "Reject collapsing multiple distinct mid-rolls into one tiny window",
             "jammed into a short time span",
             "several different sponsors",
-            "total seconds",
-            "[17:42] → 1062, not 17",
-            "2-second stub",
-            "transcript_excerpt",
+            '"accept" | "reject" | "adjust"',
+            "Never emit start/end",
+            "2-line stub",
+            "missed",
             "Return ONLY",
         )
         for phrase in required:
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, prompt)
+
+
+_WHISPER_ENV = (
+    "WHISPER_BACKEND",
+    "WHISPER_MODEL",
+    "WHISPER_DEVICE",
+    "WHISPER_COMPUTE_TYPE",
+    "GEMINI_API_KEY",
+    "LLM_MODEL",
+    "LLM_FALLBACK_MODEL",
+    "LLM_TEMPERATURE",
+    "LLM_THINKING_LEVEL",
+)
+
+
+def _clear_env() -> dict[str, str]:
+    saved = {key: os.environ[key] for key in _WHISPER_ENV if key in os.environ}
+    for key in _WHISPER_ENV:
+        os.environ.pop(key, None)
+    return saved
+
+
+def _restore_env(saved: dict[str, str]) -> None:
+    for key in _WHISPER_ENV:
+        os.environ.pop(key, None)
+    os.environ.update(saved)
+
+
+class FakeGeminiClient:
+    def __init__(self, responses: list[str]) -> None:
+        self.responses = list(responses)
+        self.calls: list[dict] = []
+
+    def generate(self, prompt: str, *, schema=None, call_name: str = "call", json_mode: bool = True):
+        self.calls.append(
+            {"prompt": prompt, "schema": schema, "call_name": call_name}
+        )
+        text = self.responses.pop(0)
+        return GeminiResult(
+            text=text,
+            model="gemini-3.5-flash",
+            model_version="gemini-3.5-flash",
+            usage={"prompt_token_count": 8, "candidates_token_count": 3},
+        )
+
+
+def _make_config(root: Path, **kwargs) -> Config:
+    defaults = dict(
+        gemini_api_key="test-key",
+        output_dir=root / "output",
+        cache_dir=root / "cache",
+        models_dir=root / "models",
+        runs_dir=root / "runs",
+        metrics_path=root / "metrics.jsonl",
+        verification_pass=False,
+        buffer_seconds=0.0,
+        min_ad_seconds=0.0,
+        max_ad_seconds=10_000.0,
+        chunk_duration_minutes=15,
+        chunk_overlap_minutes=1,
+    )
+    defaults.update(kwargs)
+    return Config(**defaults)
+
+
+def _ad_json(first: int, last: int, reason: str = "ad", confidence: float = 0.95) -> str:
+    return json.dumps(
+        {
+            "ads": [
+                {
+                    "first_id": first,
+                    "last_id": last,
+                    "confidence": confidence,
+                    "reason": reason,
+                    "transcript_excerpt": "excerpt",
+                }
+            ]
+        }
+    )
+
+
+class ParseIdPayloadTest(TestCase):
+    def test_maps_ids_and_drops_out_of_range_ids(self) -> None:
+        segments = [
+            TranscriptSegment(start=0.0, end=5.0, text="hello"),
+            TranscriptSegment(start=5.0, end=12.0, text="brought to you by acme"),
+            TranscriptSegment(start=12.0, end=20.0, text="use code POD"),
+        ]
+        index = TranscriptIndex(segments)
+        raw = json.dumps(
+            {
+                "ads": [
+                    {
+                        "first_id": 2,
+                        "last_id": 3,
+                        "confidence": 0.9,
+                        "reason": "Acme",
+                    },
+                    {
+                        "first_id": 90,
+                        "last_id": 99,
+                        "confidence": 0.9,
+                        "reason": "ghost",
+                    },
+                ]
+            }
+        )
+        regions, decisions = parse_detection_payload(raw, index, stage="test")
+        self.assertEqual(len(regions), 1)
+        self.assertEqual(regions[0].first_id, 2)
+        self.assertEqual(regions[0].last_id, 3)
+        self.assertAlmostEqual(regions[0].start, 5.0)
+        self.assertAlmostEqual(regions[0].end, 20.0)
+        self.assertTrue(any(d.action == "drop" and "bad_ids" in d.flags for d in decisions))
+
+
+class VerifyPassTest(TestCase):
+    def test_accept_reject_adjust_by_id(self) -> None:
+        segments = [
+            TranscriptSegment(start=float(i * 5), end=float(i * 5 + 5), text=f"line {i}")
+            for i in range(1, 9)
+        ]
+        index = TranscriptIndex(segments)
+        proposed, _ = parse_detection_payload(
+            json.dumps(
+                {
+                    "ads": [
+                        {"first_id": 1, "last_id": 2, "confidence": 0.9, "reason": "keep"},
+                        {"first_id": 3, "last_id": 4, "confidence": 0.9, "reason": "drop me"},
+                        {"first_id": 5, "last_id": 5, "confidence": 0.9, "reason": "stub"},
+                    ]
+                }
+            ),
+            index,
+        )
+        raw = json.dumps(
+            {
+                "reviews": [
+                    {"first_id": 1, "last_id": 2, "action": "accept"},
+                    {"first_id": 3, "last_id": 4, "action": "reject", "reason": "interview"},
+                    {
+                        "first_id": 5,
+                        "last_id": 5,
+                        "action": "adjust",
+                        "new_first_id": 5,
+                        "new_last_id": 7,
+                        "reason": "expanded host-read",
+                    },
+                ],
+                "missed": [
+                    {
+                        "first_id": 8,
+                        "last_id": 8,
+                        "confidence": 0.85,
+                        "reason": "recovered post-roll",
+                    }
+                ],
+            }
+        )
+        kept, decisions = apply_verification(raw, proposed, index)
+        reasons = {r.reason for r in kept}
+        self.assertIn("keep", reasons)
+        self.assertNotIn("drop me", reasons)
+        expanded = next(r for r in kept if r.first_id == 5)
+        self.assertEqual(expanded.last_id, 7)
+        self.assertTrue(any(r.first_id == 8 for r in kept))
+        actions = {d.action for d in decisions}
+        self.assertIn("drop", actions)
+        self.assertIn("repair", actions)
+
+    def _index(self, n: int = 8) -> tuple[TranscriptIndex, list]:
+        segments = [
+            TranscriptSegment(start=float(i * 5), end=float(i * 5 + 5), text=f"line {i}")
+            for i in range(1, n + 1)
+        ]
+        index = TranscriptIndex(segments)
+        proposed, _ = parse_detection_payload(
+            json.dumps(
+                {
+                    "ads": [
+                        {"first_id": 1, "last_id": 2, "confidence": 0.9, "reason": "A"},
+                        {"first_id": 3, "last_id": 4, "confidence": 0.9, "reason": "B"},
+                    ]
+                }
+            ),
+            index,
+        )
+        return index, proposed
+
+    def test_unmatched_explicit_ids_do_not_bind_the_next_region(self) -> None:
+        index, proposed = self._index()
+        raw = json.dumps(
+            {
+                "reviews": [
+                    {"first_id": 1, "last_id": 2, "action": "reject"},
+                    {"first_id": 1, "last_id": 2, "action": "reject"},
+                ]
+            }
+        )
+        kept, decisions = apply_verification(raw, proposed, index)
+        reasons = {r.reason for r in kept}
+        self.assertNotIn("A", reasons)
+        self.assertIn("B", reasons)
+        self.assertTrue(any("unmatched_review" in d.flags for d in decisions))
+
+    def test_accept_applies_supplied_confidence(self) -> None:
+        index, proposed = self._index()
+        raw = json.dumps(
+            {
+                "reviews": [
+                    {
+                        "first_id": 1,
+                        "last_id": 2,
+                        "action": "accept",
+                        "confidence": 0.55,
+                    }
+                ]
+            }
+        )
+        kept, _decisions = apply_verification(raw, proposed, index)
+        accepted = next(r for r in kept if r.reason == "A")
+        untouched = next(r for r in kept if r.reason == "B")
+        self.assertAlmostEqual(accepted.confidence, 0.55)
+        self.assertAlmostEqual(untouched.confidence, 0.9)
+
+    def test_all_rejects_returns_empty_list_not_failure(self) -> None:
+        index, proposed = self._index()
+        raw = json.dumps(
+            {
+                "reviews": [
+                    {"first_id": 1, "last_id": 2, "action": "reject"},
+                    {"first_id": 3, "last_id": 4, "action": "reject"},
+                ]
+            }
+        )
+        kept, decisions = apply_verification(raw, proposed, index)
+        self.assertIsNotNone(kept)
+        self.assertEqual(kept, [])
+        self.assertTrue(any("rejected" in d.flags for d in decisions))
+
+    def test_empty_reviews_still_applies_missed(self) -> None:
+        index, proposed = self._index()
+        raw = json.dumps(
+            {
+                "reviews": [],
+                "missed": [
+                    {
+                        "first_id": 8,
+                        "last_id": 8,
+                        "confidence": 0.8,
+                        "reason": "recovered",
+                    }
+                ],
+            }
+        )
+        kept, _ = apply_verification(raw, proposed, index)
+        self.assertIsNotNone(kept)
+        reasons = {r.reason for r in kept}
+        self.assertIn("A", reasons)
+        self.assertIn("B", reasons)
+        self.assertIn("recovered", reasons)
+
+
+class IdPipelineTest(TestCase):
+    def setUp(self) -> None:
+        self._saved = _clear_env()
+        config_mod._config = None
+        self._tmp = TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        config_mod._config = None
+        self._tmp.cleanup()
+        _restore_env(self._saved)
+
+    def test_detect_ads_maps_ids_and_drops_inverted_times(self) -> None:
+        cfg = _make_config(self.root)
+        words = [Word("hi", 10.2, 10.8), Word("ad", 18.0, 19.5)]
+        segments = [
+            TranscriptSegment(start=0.0, end=10.0, text="cold open"),
+            TranscriptSegment(start=10.0, end=20.0, text="sponsor pitch", words=words),
+            TranscriptSegment(start=20.0, end=30.0, text="back to the show"),
+        ]
+        fake = FakeGeminiClient(
+            [
+                json.dumps(
+                    {
+                        "ads": [
+                            {
+                                "first_id": 2,
+                                "last_id": 2,
+                                "confidence": 0.95,
+                                "reason": "sponsor",
+                            },
+                            {
+                                "start": 39 * 60,
+                                "end": 24.0,
+                                "confidence": 0.9,
+                                "reason": "inverted leftover",
+                            },
+                        ]
+                    }
+                ),
+                json.dumps({"first_word_id": 1, "last_word_id": 2}),
+            ]
+        )
+        detector = AdDetector(config=cfg, client=fake)
+        regions = detector.detect_ads(segments)
+        self.assertEqual(len(regions), 1)
+        self.assertEqual(regions[0].first_id, 2)
+        self.assertAlmostEqual(regions[0].start, 10.2)
+        self.assertAlmostEqual(regions[0].end, 19.5)
+        self.assertEqual(fake.calls[0]["call_name"], "chunk-1")
+        self.assertEqual(fake.calls[1]["call_name"], "edge-1")
+        self.assertIn("[#2 ", fake.calls[0]["prompt"])
+        self.assertIn("[w1 ", fake.calls[1]["prompt"])
+
+    def test_chunk_overlap_merges_touching_id_regions(self) -> None:
+        # 16 minutes of 30 s segments → two 15 min chunks with a 1 min overlap.
+        segments = [
+            TranscriptSegment(
+                start=float(i * 30),
+                end=float(i * 30 + 30),
+                text=f"seg {i}",
+            )
+            for i in range(32)  # 0–16:00
+        ]
+        # Overlap window is 14:00–15:00. IDs are 1-based; segment 28 starts at 14:00.
+        # Chunk 1 sees 0–15:00 (IDs 1–30), chunk 2 sees 14:00–16:00 (IDs 29–32).
+        fake = FakeGeminiClient(
+            [
+                _ad_json(29, 30, reason="chunk1-tail"),
+                _ad_json(30, 32, reason="chunk2-head"),
+            ]
+        )
+        cfg = _make_config(self.root)
+        detector = AdDetector(config=cfg, client=fake)
+        regions = detector.detect_ads(segments)
+        self.assertEqual(len(fake.calls), 2)
+        self.assertEqual(len(regions), 1)
+        self.assertEqual(regions[0].first_id, 29)
+        self.assertEqual(regions[0].last_id, 32)
+        self.assertAlmostEqual(regions[0].start, 14 * 60)
+        self.assertAlmostEqual(regions[0].end, 16 * 60)
