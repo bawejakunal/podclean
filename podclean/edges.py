@@ -116,17 +116,120 @@ Rules:
 """
 
 
-def apply_word_refinement(
+EDGE_BATCH_PROMPT = """\
+You are tightening the edges of several podcast ads that were already
+localized to transcript lines. You do not pick times. For each region you
+pick word IDs from that region's own list.
+
+Each region below is introduced by `=== REGION N ===` and lists its words as
+`[wID line L MM:SS.t–MM:SS.t] text`. Each list is the chosen lines plus a
+few neighboring words. Word IDs are unique across the whole episode, but
+neighboring regions can share context words, so only use IDs that appear in
+the list under the region you are answering.
+
+Return JSON only, with exactly one entry per region:
+{"edges": [{"region": <N>, "first_word_id": <int>, "last_word_id": <int>}, ...]}
+
+Rules, applied to each region independently:
+- first_word_id is the first word that is part of that region's ad.
+- last_word_id is the last word that is part of that region's ad.
+- Both IDs must appear in that same region's list. first_word_id must not
+  come after last_word_id.
+- If the last ad line continues into the show, stop at the last ad word.
+  Do not include the show's first words (for example a host welcome after the sponsor).
+- If the first ad line begins with the end of the show, start at the first ad word.
+- Never use a word ID from a different region.
+- Do not emit seconds.
+"""
+
+
+def format_edge_batch(
+    windows: list[tuple[int, list[IndexedWord]]],
+) -> str:
+    """Render ``(region_number, window)`` pairs for the batched edge prompt."""
+    blocks = []
+    for number, window in windows:
+        blocks.append(f"=== REGION {number} ===\n{format_word_window(window)}")
+    return "\n\n".join(blocks)
+
+
+def apply_batch_word_refinement(
     raw_text: str,
+    regions: list[AdRegion],
+    windows: list[list[IndexedWord]],
+    index: WordIndex,
+    *,
+    snap_window: float = DEFAULT_SNAP_WINDOW_SECONDS,
+) -> list[tuple[AdRegion, RegionDecision]]:
+    """Map one batched reply onto every region.
+
+    ``windows[i]`` is the word list shown for ``regions[i]`` (region number
+    ``i + 1`` in the prompt). Each region is validated against its own window
+    only, so a bad or missing entry keeps just that region's line bounds
+    while the others still get word edges. An unparseable reply keeps line
+    bounds everywhere.
+    """
+    payload = _load_object(raw_text)
+    entries: dict[int, dict] = {}
+    if payload is not None:
+        raw_edges = payload.get("edges")
+        if isinstance(raw_edges, list):
+            for position, item in enumerate(raw_edges, 1):
+                if not isinstance(item, dict):
+                    continue
+                number = _as_int(item.get("region"))
+                if number is None:
+                    # Tolerate a reply that omits region numbers but keeps order.
+                    number = position if len(raw_edges) == len(regions) else None
+                if number is not None and number not in entries:
+                    entries[number] = item
+
+    results: list[tuple[AdRegion, RegionDecision]] = []
+    for number, (region, window) in enumerate(zip(regions, windows), 1):
+        if payload is None:
+            results.append(
+                _fallback(
+                    region,
+                    index,
+                    snap_window,
+                    "word refinement JSON could not be parsed",
+                )
+            )
+            continue
+        entry = entries.get(number)
+        if entry is None:
+            results.append(
+                _fallback(
+                    region,
+                    index,
+                    snap_window,
+                    f"batched word refinement had no entry for region {number}",
+                )
+            )
+            continue
+        results.append(
+            apply_word_refinement(
+                entry, region, window, index, snap_window=snap_window
+            )
+        )
+    return results
+
+
+def apply_word_refinement(
+    raw_text: str | dict,
     region: AdRegion,
     window: list[IndexedWord],
     index: WordIndex,
     *,
     snap_window: float = DEFAULT_SNAP_WINDOW_SECONDS,
 ) -> tuple[AdRegion, RegionDecision]:
-    """Map a word-id reply onto *region*. Invalid replies keep line bounds."""
+    """Map a word-id reply onto *region*. Invalid replies keep line bounds.
+
+    *raw_text* may also be an already-parsed ``{"first_word_id", "last_word_id"}``
+    object, which the batched path uses.
+    """
     allowed = {item.word_id: item for item in window}
-    payload = _load_object(raw_text)
+    payload = raw_text if isinstance(raw_text, dict) else _load_object(raw_text)
     if payload is None:
         return _fallback(region, index, snap_window, "word refinement JSON could not be parsed")
 

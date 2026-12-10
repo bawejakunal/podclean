@@ -18,7 +18,10 @@ Every `podclean file` / `podclean feed` invocation creates a folder:
     verify-request.txt
     verify-response.txt
     verify-meta.json
-    edge-1-request.txt
+    edges-request.txt        # one batched word-edge call for every region
+    edges-response.txt
+    edges-meta.json
+    edge-1-request.txt       # only with EDGE_REFINE_MODE=per-region
     edge-1-response.txt
     edge-1-meta.json
   stages/
@@ -47,7 +50,7 @@ The LLM never emits free-form seconds. Each transcript line is printed as:
 [#41 02:37.2–02:41.0] this episode is brought to you by Acme
 ```
 
-Detection returns `first_id` / `last_id`. A second call then returns `first_word_id` / `last_word_id` for the words on those lines (plus a few neighbors). Code maps those indexes to word start/end times. An invalid word reply keeps the line bounds. The verify pass may only `accept`, `reject`, or `adjust` by line ID (plus optional `missed` recoveries). The cutter then snaps each edge to a nearby silence gap (`SNAP_WINDOW_SECONDS`, default 1) and joins with `CROSSFADE_MS` (default 80). `BUFFER_SECONDS` defaults to 0.
+Detection returns `first_id` / `last_id`. One more call then returns `first_word_id` / `last_word_id` for every region, each from that region's own word list (the lines plus a few neighbors). `EDGE_REFINE_MODE=per-region` makes one call per region instead. Code maps those indexes to word start/end times. An invalid word reply keeps the line bounds. The verify pass may only `accept`, `reject`, or `adjust` by line ID (plus optional `missed` recoveries). The cutter then snaps each edge to a nearby silence gap (`SNAP_WINDOW_SECONDS`, default 1) and joins with `CROSSFADE_MS` (default 80). `BUFFER_SECONDS` defaults to 0.
 
 Invalid regions (`start >= end`, out of range, NaN) are dropped with a warning and never reach the cutter.
 

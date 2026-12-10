@@ -175,6 +175,8 @@ class LlmConfigTest(TestCase):
             "DETECT_CHUNK_THRESHOLD_TOKENS",
             "CHUNK_DURATION_MINUTES",
             "CHUNK_OVERLAP_MINUTES",
+            "LLM_RETRY_WAITS",
+            "EDGE_REFINE_MODE",
         )
         self._saved = {key: os.environ[key] for key in self._keys if key in os.environ}
         for key in self._keys:
@@ -232,6 +234,27 @@ class LlmConfigTest(TestCase):
         self.assertEqual(cfg.detect_chunk_threshold_tokens, 50_000)
         self.assertEqual(cfg.chunk_duration_minutes, 20)
         self.assertEqual(cfg.chunk_overlap_minutes, 2)
+
+    def test_retry_waits_and_edge_mode_defaults(self) -> None:
+        cfg = Config(gemini_api_key="k")
+        self.assertEqual(cfg.llm_retry_waits, (15.0, 30.0, 60.0))
+        self.assertEqual(cfg.edge_refine_mode, "batch")
+        self.assertEqual(cfg.validate(), [])
+
+    def test_retry_waits_and_edge_mode_from_env(self) -> None:
+        os.environ["LLM_RETRY_WAITS"] = "5, 10"
+        os.environ["EDGE_REFINE_MODE"] = "Per-Region"
+        cfg = Config(gemini_api_key="k")
+        self.assertEqual(cfg.llm_retry_waits, (5.0, 10.0))
+        self.assertEqual(cfg.edge_refine_mode, "per-region")
+        self.assertEqual(cfg.validate(), [])
+
+    def test_invalid_retry_waits_and_edge_mode_fail_validate(self) -> None:
+        os.environ["LLM_RETRY_WAITS"] = "soon"
+        os.environ["EDGE_REFINE_MODE"] = "both"
+        errors = Config(gemini_api_key="k").validate()
+        self.assertTrue(any("LLM_RETRY_WAITS" in e for e in errors))
+        self.assertTrue(any("EDGE_REFINE_MODE" in e for e in errors))
 
     def test_invalid_temperature_is_reported_by_validate(self) -> None:
         os.environ["LLM_TEMPERATURE"] = "medium"

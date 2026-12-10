@@ -13,7 +13,9 @@ from podclean.formats import OUTPUT_FORMATS
 from podclean.gemini import (
     DEFAULT_LLM_FALLBACK_MODEL,
     DEFAULT_LLM_MODEL,
+    DEFAULT_RETRY_WAITS,
     DEFAULT_THINKING_LEVEL,
+    parse_retry_waits,
     normalize_thinking_level,
 )
 
@@ -163,6 +165,12 @@ class Config:
     chunk_duration_minutes: int = DEFAULT_CHUNK_DURATION_MINUTES
     chunk_overlap_minutes: int = DEFAULT_CHUNK_OVERLAP_MINUTES
     verification_pass: bool = True
+    # "batch": one Gemini call refines every region. "per-region": the older
+    # one-call-per-ad path (EDGE_REFINE_MODE).
+    edge_refine_mode: str = "batch"
+    # Seconds to wait before each retry of a 429/503 on one model, then fall
+    # back (LLM_RETRY_WAITS="15,30,60"; "0" means no retries).
+    llm_retry_waits: tuple[float, ...] = DEFAULT_RETRY_WAITS
     min_ad_seconds: float = 10.0
     max_ad_seconds: float = 300.0
 
@@ -279,6 +287,16 @@ class Config:
                 f"Invalid LLM_TEMPERATURE={self._llm_temperature_error!r}. "
                 "Use a number between 0 and 2."
             )
+        if getattr(self, "_llm_retry_waits_error", None):
+            errors.append(
+                f"Invalid LLM_RETRY_WAITS={self._llm_retry_waits_error!r}. "
+                "Use comma-separated seconds such as 15,30,60 (or 0 for none)."
+            )
+        if self.edge_refine_mode not in ("batch", "per-region"):
+            errors.append(
+                f"Invalid EDGE_REFINE_MODE={self.edge_refine_mode!r}. "
+                "Use 'batch' or 'per-region'."
+            )
         if self.crossfade_ms < 0:
             errors.append("CROSSFADE_MS must be >= 0.")
         if self.buffer_seconds < 0:
@@ -362,6 +380,16 @@ class Config:
                 self.llm_temperature = float(temp_raw)
             except ValueError:
                 self._llm_temperature_error = temp_raw
+        self._llm_retry_waits_error: str | None = None
+        waits_raw = os.getenv("LLM_RETRY_WAITS")
+        if waits_raw is not None and waits_raw.strip() != "":
+            try:
+                self.llm_retry_waits = parse_retry_waits(waits_raw)
+            except ValueError:
+                self._llm_retry_waits_error = waits_raw
+        edge_mode = (os.getenv("EDGE_REFINE_MODE") or "").strip().lower()
+        if edge_mode:
+            self.edge_refine_mode = edge_mode
         min_ad = os.getenv("MIN_AD_SECONDS")
         if min_ad:
             self.min_ad_seconds = float(min_ad)

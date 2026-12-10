@@ -289,6 +289,9 @@ def _write_run_metrics(
         "transcribe_s": round(t_transcribe, 3),
         "detect_s": round(t_detect, 3),
         "tokens": run_log.meta.get("last_usage") or {},
+        "gemini_calls": run_log.meta.get("gemini_calls"),
+        "gemini_requests": run_log.meta.get("gemini_requests"),
+        "gemini_calls_by_name": run_log.meta.get("gemini_calls_by_name"),
         "preview": preview,
     }
     run_log.append_metrics(config.metrics_path, record)

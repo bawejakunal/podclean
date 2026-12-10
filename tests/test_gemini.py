@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest import mock
 from unittest import TestCase
 
 from podclean.gemini import (
     DEFAULT_LLM_FALLBACK_MODEL,
     DEFAULT_LLM_MODEL,
+    DEFAULT_RETRY_WAITS,
     DETECTION_RESPONSE_SCHEMA,
+    EDGE_BATCH_RESPONSE_SCHEMA,
     RETRYABLE_CODES,
     GeminiClient,
     GeminiQuotaExceeded,
     GeminiResult,
     _error_code,
     is_daily_quota_error,
+    parse_retry_waits,
     plan_generation,
     sampling_params_supported,
     uses_thinking_level,
@@ -256,6 +260,109 @@ class FallbackClientTest(TestCase):
         self.assertIn("gemini-4-hydrogen", str(raised.exception))
         self.assertIn("gemini-3.8-flash", str(raised.exception))
         self.assertEqual(len(inner.models.calls), 2)
+
+
+def _ok(text: str = '{"ads": []}') -> SimpleNamespace:
+    return SimpleNamespace(text=text, model_version="m", usage_metadata=None)
+
+
+class RetryWaitsTest(TestCase):
+    def _client(self, script, **kwargs) -> tuple[GeminiClient, SimpleNamespace]:
+        inner = SimpleNamespace(models=_FakeModels(script))
+        client = GeminiClient(
+            "key",
+            model="gemini-4-hydrogen",
+            fallback_model="gemini-3.8-flash",
+            inner=inner,
+            **kwargs,
+        )
+        return client, inner
+
+    def test_default_waits_are_15_30_60(self) -> None:
+        self.assertEqual(DEFAULT_RETRY_WAITS, (15.0, 30.0, 60.0))
+        client, _ = self._client([])
+        self.assertEqual(client.retry_waits, (15.0, 30.0, 60.0))
+
+    def test_503s_wait_15_30_60_before_falling_back(self) -> None:
+        script = [_FakeAPIError(503)] * 4 + [_ok()]
+        client, inner = self._client(script)
+        with mock.patch("podclean.gemini.time.sleep") as sleep:
+            result = client.generate("p", call_name="detect")
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [15.0, 30.0, 60.0])
+        self.assertTrue(result.used_fallback)
+        models = [c["model"] for c in inner.models.calls]
+        self.assertEqual(models, ["gemini-4-hydrogen"] * 4 + ["gemini-3.8-flash"])
+
+    def test_a_503_that_clears_on_the_longer_wait_stays_on_the_main_model(self) -> None:
+        script = [_FakeAPIError(503)] * 3 + [_ok()]
+        client, inner = self._client(script)
+        with mock.patch("podclean.gemini.time.sleep") as sleep:
+            result = client.generate("p", call_name="detect")
+        self.assertFalse(result.used_fallback)
+        self.assertEqual(len(sleep.call_args_list), 3)
+        self.assertEqual(client.request_count, 4)
+
+    def test_waits_are_configurable(self) -> None:
+        client, inner = self._client(
+            [_FakeAPIError(503), _FakeAPIError(503), _ok()], retry_waits=(1.0, 2.0)
+        )
+        with mock.patch("podclean.gemini.time.sleep") as sleep:
+            client.generate("p", call_name="x")
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [1.0, 2.0])
+        self.assertEqual(len(inner.models.calls), 3)
+
+    def test_empty_waits_means_one_attempt_per_model(self) -> None:
+        client, inner = self._client([_FakeAPIError(503), _ok()], retry_waits=())
+        with mock.patch("podclean.gemini.time.sleep") as sleep:
+            result = client.generate("p", call_name="x")
+        sleep.assert_not_called()
+        self.assertTrue(result.used_fallback)
+
+    def test_legacy_linear_arguments_still_work(self) -> None:
+        client, _ = self._client([], max_retries=3, retry_base_seconds=10)
+        self.assertEqual(client.retry_waits, (10.0, 20.0))
+
+    def test_parse_retry_waits(self) -> None:
+        self.assertEqual(parse_retry_waits("15,30,60"), (15.0, 30.0, 60.0))
+        self.assertEqual(parse_retry_waits(" 5  10 "), (5.0, 10.0))
+        self.assertEqual(parse_retry_waits(""), DEFAULT_RETRY_WAITS)
+        self.assertEqual(parse_retry_waits("0"), ())
+        for bad in ("abc", "-5", "10,x"):
+            with self.assertRaises(ValueError):
+                parse_retry_waits(bad)
+
+
+class RequestCountingTest(TestCase):
+    def test_counts_every_request_including_retries_and_fallback(self) -> None:
+        inner = SimpleNamespace(
+            models=_FakeModels([_FakeAPIError(503), _ok(), _ok()])
+        )
+        client = GeminiClient(
+            "key", model="a", fallback_model="b", retry_waits=(0,), inner=inner
+        )
+        client.generate("p", call_name="detect")
+        client.generate("p", call_name="verify")
+        stats = client.usage_stats()
+        self.assertEqual(stats["requests"], 3)
+        self.assertEqual(stats["failed_requests"], 1)
+        self.assertEqual(stats["fallback_requests"], 0)
+        self.assertEqual(stats["by_call"], {"detect": 2, "verify": 1})
+
+    def test_fallback_requests_are_counted(self) -> None:
+        inner = SimpleNamespace(models=_FakeModels([_FakeAPIError(503), _ok()]))
+        client = GeminiClient(
+            "key", model="a", fallback_model="b", retry_waits=(), inner=inner
+        )
+        client.generate("p", call_name="detect")
+        self.assertEqual(client.usage_stats()["fallback_requests"], 1)
+
+
+class EdgeBatchSchemaTest(TestCase):
+    def test_schema_requires_region_and_word_ids(self) -> None:
+        item = EDGE_BATCH_RESPONSE_SCHEMA["properties"]["edges"]["items"]
+        self.assertEqual(
+            set(item["required"]), {"region", "first_word_id", "last_word_id"}
+        )
 
 
 class DailyQuotaDetectionTest(TestCase):
