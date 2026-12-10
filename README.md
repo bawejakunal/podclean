@@ -15,12 +15,14 @@ Audio File → Transcribe (Whisper) → Detect Ads (Gemini AI) → Remove & Expo
 3. **Remove** — Snaps each cut to the nearest quiet gap within about ±1s without entering a neighboring non-ad word, then joins the kept audio with a short crossfade (default 80 ms, no extra padding). Invalid regions (inverted, out of range, NaN) are dropped with a warning and never applied silently
 4. **Export** — Outputs a clean MP3 file ready to listen to
 
-Gemini's free tier allows 20 requests per day per model. With verify and word-edge calls on, a typical episode now uses **one detect call** plus one verify call plus one edge call per ad. Detect only splits into overlapping windows when the episode is longer than `DETECT_CHUNK_THRESHOLD_MINUTES` (default 3 hours) or the formatted transcript is estimated over `DETECT_CHUNK_THRESHOLD_TOKENS`.
+Gemini's free tier allows 20 requests per day per model. With verify and word-edge calls on, a typical episode uses **three Gemini calls**: one detect, one verify, and one batched edge call that refines every ad at once (`EDGE_REFINE_MODE=per-region` restores one edge call per ad). Detect only splits into overlapping windows when the episode is longer than `DETECT_CHUNK_THRESHOLD_MINUTES` (default 3 hours) or the formatted transcript is estimated over `DETECT_CHUNK_THRESHOLD_TOKENS`.
 
 | Episode | Ads | Detect + verify + edges (before → after) |
 |---------|-----|------------------------------------------|
-| 25 minutes | 3 | 2+1+3 = **6** → 1+1+3 = **5** |
-| 2 hours | 6 | ~8+1+6 = **15** → 1+1+6 = **8** |
+| 25 minutes | 3 | 1+1+3 = 5 → 1+1+1 = **3** |
+| 2 hours | 6 | 1+1+6 = 8 → 1+1+1 = **3** |
+
+A run prints `Gemini calls this episode: N (detect 1, verify 1, edges 1)`, adds retries and fallback attempts when there were any, and stores `gemini_calls` / `gemini_requests` in the run's `meta.json` and in `metrics.jsonl`. No ads found is one call; if verify rejects everything, two.
 
 ## Quick Start
 
@@ -199,6 +201,8 @@ See [Configuration](#configuration) above for where these files are read from (`
 |----------|-------------|---------|
 | `GEMINI_API_KEY` | Google Gemini API key | *(required)* |
 | `LLM_MODEL` | Gemini model id for detection and verify | `gemini-4-hydrogen` |
+| `LLM_RETRY_WAITS` | Seconds to wait before each retry of a 429/503 on a model, then fall back. `0` means no retries | `15,30,60` |
+| `EDGE_REFINE_MODE` | `batch` (one call for all ads) or `per-region` (older, one call per ad) | `batch` |
 | `LLM_FALLBACK_MODEL` | Fallback model after 429/503 retries | `gemini-3.8-flash` |
 | `LLM_THINKING_LEVEL` | Thinking level (`medium` on the default model) | `medium` |
 | `LLM_TEMPERATURE` | Sampling temperature (optional; omitted on Gemini 3 and 4 unless set) | unset |

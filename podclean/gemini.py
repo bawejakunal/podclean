@@ -44,6 +44,33 @@ _SUPPORTED_THINKING: dict[str, frozenset[str]] = {
 
 RETRYABLE_CODES = {429, 503}
 
+# Seconds to wait before each retry on one model (429 rate limit or 503).
+# Three waits means up to four attempts on a model before falling back.
+# Override with LLM_RETRY_WAITS="15,30,60".
+DEFAULT_RETRY_WAITS: tuple[float, ...] = (15.0, 30.0, 60.0)
+
+
+def parse_retry_waits(value: str) -> tuple[float, ...]:
+    """Parse ``"15,30,60"`` into seconds. Raises ValueError when invalid.
+
+    An empty string is the default. ``"0"`` or ``"none"`` means no retries
+    (one attempt per model).
+    """
+    text = (value or "").strip().lower()
+    if text == "":
+        return DEFAULT_RETRY_WAITS
+    if text in {"0", "none", "off"}:
+        return ()
+    waits: list[float] = []
+    for part in re.split(r"[,\s]+", text):
+        if not part:
+            continue
+        seconds = float(part)
+        if seconds != seconds or seconds < 0 or seconds == float("inf"):
+            raise ValueError(f"invalid wait {part!r}")
+        waits.append(seconds)
+    return tuple(waits)
+
 # Free-tier daily caps are per model. Retrying a 429 that is a daily quota
 # error burns extra requests (and minutes) without recovering. Rate-limit
 # 429s still retry; daily-quota 429s skip to the fallback or fail fast.
@@ -138,6 +165,37 @@ EDGE_RESPONSE_SCHEMA: dict[str, Any] = {
         },
     },
     "required": ["first_word_id", "last_word_id"],
+}
+
+# One call that refines every ad region at once. Each item names the region
+# it answers (the 1-based ``region`` label shown in the prompt) and picks word
+# IDs from that region's own word list.
+EDGE_BATCH_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "edges": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "region": {
+                        "type": "integer",
+                        "description": "Region number from the prompt",
+                    },
+                    "first_word_id": {
+                        "type": "integer",
+                        "description": "ID of the first word that is part of the ad",
+                    },
+                    "last_word_id": {
+                        "type": "integer",
+                        "description": "ID of the last word that is part of the ad",
+                    },
+                },
+                "required": ["region", "first_word_id", "last_word_id"],
+            },
+        }
+    },
+    "required": ["edges"],
 }
 
 _MODEL_VERSION_RE = re.compile(r"gemini-(\d+)(?:\.(\d+))?", re.IGNORECASE)
@@ -456,8 +514,9 @@ class GeminiClient:
         fallback_model: str | None = DEFAULT_LLM_FALLBACK_MODEL,
         temperature: float | None = None,
         thinking_level: str | None = DEFAULT_THINKING_LEVEL,
-        max_retries: int = 3,
-        retry_base_seconds: float = 15.0,
+        max_retries: int | None = None,
+        retry_base_seconds: float | None = None,
+        retry_waits: tuple[float, ...] | list[float] | None = None,
         run_log: RunLog | None = None,
         inner: Any | None = None,
     ) -> None:
@@ -467,8 +526,23 @@ class GeminiClient:
             self.fallback_model = None
         self.temperature = temperature
         self.thinking_level = thinking_level
-        self.max_retries = max_retries
-        self.retry_base_seconds = retry_base_seconds
+        # ``retry_waits`` wins. The older linear form (``max_retries`` attempts,
+        # ``retry_base_seconds`` * n) is kept for callers that still pass it.
+        if retry_waits is not None:
+            self.retry_waits = tuple(float(w) for w in retry_waits)
+        elif max_retries is not None or retry_base_seconds is not None:
+            attempts = max(1, 3 if max_retries is None else max_retries)
+            base = 15.0 if retry_base_seconds is None else retry_base_seconds
+            self.retry_waits = tuple(base * (n + 1) for n in range(attempts - 1))
+        else:
+            self.retry_waits = DEFAULT_RETRY_WAITS
+        self.max_retries = len(self.retry_waits) + 1
+        self.retry_base_seconds = self.retry_waits[0] if self.retry_waits else 0.0
+        # Request accounting for this client (one client per episode).
+        self.request_count = 0
+        self.failed_request_count = 0
+        self.requests_by_call: dict[str, int] = {}
+        self.fallback_request_count = 0
         self.run_log = run_log
         if inner is not None:
             self._inner = inner
@@ -519,15 +593,17 @@ class GeminiClient:
                 response_schema=schema,
                 json_mode=json_mode,
             )
-            attempts = max(1, self.max_retries)
+            attempts = len(self.retry_waits) + 1
             daily_quota = False
             for attempt in range(attempts):
+                self._count_request(call_name, used_fallback)
                 try:
                     result = self._once(prompt, plan)
                     result.used_fallback = used_fallback
                     self._record(call_name, prompt, result, schema)
                     return result
                 except Exception as exc:
+                    self.failed_request_count += 1
                     last_error = exc
                     code = _error_code(exc)
                     retryable = code in RETRYABLE_CODES
@@ -541,7 +617,7 @@ class GeminiClient:
                         )
                         break
                     if retryable and attempt < attempts - 1:
-                        wait = self.retry_base_seconds * (attempt + 1)
+                        wait = self.retry_waits[attempt]
                         console.print(
                             f"[yellow]Gemini {code} on {model}. "
                             f"Waiting {wait:.0f}s before retry "
@@ -564,6 +640,23 @@ class GeminiClient:
                 raise GeminiQuotaExceeded(message) from last_error
         assert last_error is not None
         raise last_error
+
+    def _count_request(self, call_name: str, used_fallback: bool) -> None:
+        self.request_count += 1
+        self.requests_by_call[call_name] = (
+            self.requests_by_call.get(call_name, 0) + 1
+        )
+        if used_fallback:
+            self.fallback_request_count += 1
+
+    def usage_stats(self) -> dict[str, Any]:
+        """Requests sent to the API so far (retries and fallback included)."""
+        return {
+            "requests": self.request_count,
+            "failed_requests": self.failed_request_count,
+            "fallback_requests": self.fallback_request_count,
+            "by_call": dict(self.requests_by_call),
+        }
 
     def _once(self, prompt: str, plan: GenerationPlan) -> GeminiResult:
         if types is None:

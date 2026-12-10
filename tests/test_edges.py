@@ -8,7 +8,9 @@ from unittest import TestCase
 from podclean.config import Config
 from podclean.edges import (
     WordIndex,
+    apply_batch_word_refinement,
     apply_word_refinement,
+    format_edge_batch,
     format_word_window,
     snap_time,
 )
@@ -81,6 +83,124 @@ class WordRefinementTest(TestCase):
         self.assertIn("[w3 line 1 ", text)
         self.assertIn("Apparel", text)
         self.assertNotIn("start", text.lower())
+
+
+def _two_lines() -> tuple[WordIndex, list[AdRegion]]:
+    """Line 1 = words 1-3 (ad), line 2 = words 4-6 (show), line 3 = words 7-9 (ad)."""
+    segments = []
+    for line in range(3):
+        base = line * 10.0
+        words = [
+            Word(f"x{line}{n}", base + n * 3.0, base + n * 3.0 + 3.0)
+            for n in range(3)
+        ]
+        segments.append(
+            TranscriptSegment(start=base, end=base + 9.0, text="t", words=words)
+        )
+    index = WordIndex(segments)
+    regions = [
+        AdRegion(start=0.0, end=9.0, confidence=0.9, reason="a", first_id=1, last_id=1),
+        AdRegion(start=20.0, end=29.0, confidence=0.9, reason="b", first_id=3, last_id=3),
+    ]
+    return index, regions
+
+
+class BatchWordRefinementTest(TestCase):
+    def _windows(self, index, regions):
+        return [
+            index.window_for_lines(r.first_id, r.last_id, context_words=0)
+            for r in regions
+        ]
+
+    def test_each_region_gets_its_own_word_ids(self) -> None:
+        index, regions = _two_lines()
+        windows = self._windows(index, regions)
+        raw = json.dumps(
+            {
+                "edges": [
+                    {"region": 1, "first_word_id": 2, "last_word_id": 3},
+                    {"region": 2, "first_word_id": 7, "last_word_id": 8},
+                ]
+            }
+        )
+        out = apply_batch_word_refinement(raw, regions, windows, index)
+        self.assertEqual([r.first_word_id for r, _ in out], [2, 7])
+        self.assertEqual([r.last_word_id for r, _ in out], [3, 8])
+        self.assertTrue(all("word_edge" in d.flags for _, d in out))
+
+    def test_reply_order_does_not_matter(self) -> None:
+        index, regions = _two_lines()
+        raw = json.dumps(
+            {
+                "edges": [
+                    {"region": 2, "first_word_id": 7, "last_word_id": 8},
+                    {"region": 1, "first_word_id": 2, "last_word_id": 3},
+                ]
+            }
+        )
+        out = apply_batch_word_refinement(
+            raw, regions, self._windows(index, regions), index
+        )
+        self.assertEqual([r.first_word_id for r, _ in out], [2, 7])
+
+    def test_missing_entry_falls_back_only_for_that_region(self) -> None:
+        index, regions = _two_lines()
+        raw = json.dumps(
+            {"edges": [{"region": 1, "first_word_id": 2, "last_word_id": 3}]}
+        )
+        out = apply_batch_word_refinement(
+            raw, regions, self._windows(index, regions), index
+        )
+        self.assertEqual(out[0][0].first_word_id, 2)
+        self.assertIsNone(out[1][0].first_word_id)
+        self.assertIn("word_edge_fallback", out[1][1].flags)
+        self.assertAlmostEqual(out[1][0].start, 20.0)
+
+    def test_word_id_from_another_region_is_rejected(self) -> None:
+        index, regions = _two_lines()
+        raw = json.dumps(
+            {
+                "edges": [
+                    {"region": 1, "first_word_id": 7, "last_word_id": 8},
+                    {"region": 2, "first_word_id": 7, "last_word_id": 8},
+                ]
+            }
+        )
+        out = apply_batch_word_refinement(
+            raw, regions, self._windows(index, regions), index
+        )
+        self.assertIsNone(out[0][0].first_word_id)
+        self.assertEqual(out[1][0].first_word_id, 7)
+
+    def test_unparseable_or_wrong_shape_keeps_all_line_bounds(self) -> None:
+        index, regions = _two_lines()
+        windows = self._windows(index, regions)
+        for raw in ("", "nope", json.dumps({"edges": "x"}), json.dumps([1])):
+            out = apply_batch_word_refinement(raw, regions, windows, index)
+            self.assertEqual(len(out), 2)
+            self.assertTrue(all(r.first_word_id is None for r, _ in out), raw)
+
+    def test_regions_without_numbers_match_by_position_when_counts_agree(self) -> None:
+        index, regions = _two_lines()
+        raw = json.dumps(
+            {
+                "edges": [
+                    {"first_word_id": 2, "last_word_id": 3},
+                    {"first_word_id": 7, "last_word_id": 8},
+                ]
+            }
+        )
+        out = apply_batch_word_refinement(
+            raw, regions, self._windows(index, regions), index
+        )
+        self.assertEqual([r.first_word_id for r, _ in out], [2, 7])
+
+    def test_prompt_labels_regions(self) -> None:
+        index, regions = _two_lines()
+        text = format_edge_batch(list(enumerate(self._windows(index, regions), 1)))
+        self.assertIn("=== REGION 1 ===", text)
+        self.assertIn("=== REGION 2 ===", text)
+        self.assertIn("[w7 line 3 ", text)
 
 
 class SilenceSnapTest(TestCase):

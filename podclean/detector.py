@@ -19,13 +19,17 @@ from rich.console import Console
 
 from podclean.config import Config, get_config
 from podclean.edges import (
+    EDGE_BATCH_PROMPT,
     EDGE_PROMPT,
     WordIndex,
+    apply_batch_word_refinement,
     apply_word_refinement,
+    format_edge_batch,
     format_word_window,
 )
 from podclean.gemini import (
     DETECTION_RESPONSE_SCHEMA,
+    EDGE_BATCH_RESPONSE_SCHEMA,
     EDGE_RESPONSE_SCHEMA,
     VERIFY_RESPONSE_SCHEMA,
     GeminiClient,
@@ -302,9 +306,13 @@ class AdDetector:
                 fallback_model=self._cfg.llm_fallback_model,
                 temperature=self._cfg.llm_temperature,
                 thinking_level=self._cfg.llm_thinking_level,
+                retry_waits=self._cfg.llm_retry_waits,
                 run_log=run_log,
             )
         self._run_log = run_log
+        # Logical Gemini calls this detector made, by call name (detect,
+        # verify, edges, ...). Retries are counted separately by the client.
+        self._call_counts: dict[str, int] = {}
         self._confidence_threshold = self._cfg.detection_confidence_threshold
         self._chunk_threshold_seconds = (
             self._cfg.detect_chunk_threshold_minutes * 60
@@ -490,7 +498,51 @@ class AdDetector:
             f"[bold green]✓[/] Detected [bold]{len(padded)}[/] ad region(s) "
             f"totalling [bold]{fmt_duration(sum(r.duration for r in padded))}[/]"
         )
+        self._log_call_summary()
         return padded
+
+    def gemini_call_summary(self) -> dict:
+        """Gemini usage so far for this episode.
+
+        ``calls`` are logical calls (detect, verify, edges). ``requests`` also
+        counts retries and fallback attempts when the client reports them;
+        that is the figure that uses up the daily quota.
+        """
+        calls = sum(self._call_counts.values())
+        summary: dict = {"calls": calls, "by_call": dict(self._call_counts)}
+        stats_fn = getattr(self._client, "usage_stats", None)
+        if callable(stats_fn):
+            stats = stats_fn()
+            summary["requests"] = stats.get("requests", calls)
+            summary["failed_requests"] = stats.get("failed_requests", 0)
+            summary["fallback_requests"] = stats.get("fallback_requests", 0)
+        else:
+            summary["requests"] = calls
+        return summary
+
+    def _log_call_summary(self) -> None:
+        summary = self.gemini_call_summary()
+        parts = ", ".join(
+            f"{name} {count}" for name, count in summary["by_call"].items()
+        )
+        extra = ""
+        retries = summary["requests"] - summary["calls"]
+        if retries > 0:
+            extra = (
+                f"; {summary['requests']} API requests including "
+                f"{retries} retry/fallback"
+            )
+        console.print(
+            f"  Gemini calls this episode: [bold cyan]{summary['calls']}[/]"
+            + (f" ({parts})" if parts else "")
+            + extra
+        )
+        if self._run_log is not None:
+            self._run_log.update_meta(
+                gemini_calls=summary["calls"],
+                gemini_requests=summary["requests"],
+                gemini_calls_by_name=summary["by_call"],
+            )
 
     # ------------------------------------------------------------------
     # Transcript formatting (ID protocol)
@@ -633,6 +685,10 @@ class AdDetector:
         result: GeminiResult = self._client.generate(
             prompt, schema=schema, call_name=call_name
         )
+        group = "chunk" if call_name.startswith("chunk-") else (
+            "edge" if call_name.startswith("edge-") else call_name
+        )
+        self._call_counts[group] = self._call_counts.get(group, 0) + 1
         if self._run_log is not None and result.model_version:
             self._run_log.update_meta(
                 last_model=result.model,
@@ -686,7 +742,55 @@ class AdDetector:
     def _refine_word_edges(
         self, index: TranscriptIndex, regions: list[AdRegion]
     ) -> list[AdRegion]:
-        """Ask Gemini for the first and last ad word inside each region."""
+        """Ask Gemini for the first and last ad word inside each region.
+
+        One batched call for every region by default. ``EDGE_REFINE_MODE=
+        per-region`` keeps the older one-call-per-ad path.
+        """
+        if self._cfg.edge_refine_mode == "per-region":
+            return self._refine_word_edges_per_region(index, regions)
+        words = WordIndex(index.segments)
+        windows: dict[int, list] = {}
+        for pos, region in enumerate(regions):
+            window = words.window_for_lines(region.first_id, region.last_id)
+            if window:
+                windows[pos] = window
+        if not windows:
+            return list(regions)
+
+        order = sorted(windows)
+        prompt = (
+            f"{EDGE_BATCH_PROMPT}\n\n"
+            f"--- WORDS ---\n"
+            f"{format_edge_batch([(n, windows[pos]) for n, pos in enumerate(order, 1)])}"
+            f"\n--- END ---"
+        )
+        raw = self._call_gemini(
+            prompt,
+            schema=EDGE_BATCH_RESPONSE_SCHEMA,
+            call_name="edges",
+        )
+        results = apply_batch_word_refinement(
+            raw,
+            [regions[pos] for pos in order],
+            [windows[pos] for pos in order],
+            words,
+            snap_window=self._cfg.snap_window_seconds,
+        )
+        by_pos = dict(zip(order, results))
+        refined: list[AdRegion] = []
+        for pos, region in enumerate(regions):
+            if pos not in by_pos:
+                refined.append(region)
+                continue
+            updated, decision = by_pos[pos]
+            self._record_decisions([decision])
+            refined.append(region if updated.end <= updated.start else updated)
+        return refined
+
+    def _refine_word_edges_per_region(
+        self, index: TranscriptIndex, regions: list[AdRegion]
+    ) -> list[AdRegion]:
         words = WordIndex(index.segments)
         refined: list[AdRegion] = []
         for idx, region in enumerate(regions, 1):

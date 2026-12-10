@@ -484,7 +484,13 @@ class IdPipelineTest(TestCase):
                         ]
                     }
                 ),
-                json.dumps({"first_word_id": 1, "last_word_id": 2}),
+                json.dumps(
+                    {
+                        "edges": [
+                            {"region": 1, "first_word_id": 1, "last_word_id": 2}
+                        ]
+                    }
+                ),
             ]
         )
         detector = AdDetector(config=cfg, client=fake)
@@ -494,9 +500,10 @@ class IdPipelineTest(TestCase):
         self.assertAlmostEqual(regions[0].start, 10.2)
         self.assertAlmostEqual(regions[0].end, 19.5)
         self.assertEqual(fake.calls[0]["call_name"], "detect")
-        self.assertEqual(fake.calls[1]["call_name"], "edge-1")
+        self.assertEqual(fake.calls[1]["call_name"], "edges")
         self.assertIn("[#2 ", fake.calls[0]["prompt"])
         self.assertIn("FULL EPISODE TRANSCRIPT", fake.calls[0]["prompt"])
+        self.assertIn("=== REGION 1 ===", fake.calls[1]["prompt"])
         self.assertIn("[w1 ", fake.calls[1]["prompt"])
 
     def test_chunk_overlap_merges_touching_id_regions(self) -> None:
@@ -584,6 +591,204 @@ class IdPipelineTest(TestCase):
         self.assertEqual(len(regions), 1)
         self.assertEqual(regions[0].first_id, 29)
         self.assertEqual(regions[0].last_id, 32)
+
+
+def _three_ad_segments() -> list[TranscriptSegment]:
+    """Ten 10 s lines with word timings. Lines 3 and 7 are ads."""
+    segments = []
+    for line in range(10):
+        start = line * 10.0
+        words = [
+            Word(f"w{line}a", start + 0.5, start + 2.0),
+            Word(f"w{line}b", start + 2.0, start + 5.0),
+            Word(f"w{line}c", start + 5.0, start + 9.0),
+        ]
+        segments.append(
+            TranscriptSegment(
+                start=start, end=start + 10.0, text=f"line {line + 1}", words=words
+            )
+        )
+    return segments
+
+
+def _two_ad_detect() -> str:
+    return json.dumps(
+        {
+            "ads": [
+                {"first_id": 3, "last_id": 3, "confidence": 0.9, "reason": "a"},
+                {"first_id": 7, "last_id": 7, "confidence": 0.9, "reason": "b"},
+            ]
+        }
+    )
+
+
+def _accept_both() -> str:
+    return json.dumps(
+        {
+            "reviews": [
+                {"first_id": 3, "last_id": 3, "action": "accept"},
+                {"first_id": 7, "last_id": 7, "action": "accept"},
+            ]
+        }
+    )
+
+
+class BatchedCallCountTest(TestCase):
+    """Detect + verify + one batched edge call, however many ads there are."""
+
+    def setUp(self) -> None:
+        self._saved = _clear_env()
+        config_mod._config = None
+        self._tmp = TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        config_mod._config = None
+        self._tmp.cleanup()
+        _restore_env(self._saved)
+
+    def _edges_reply(self) -> str:
+        # Region 1 = line 3 (words 7-9), region 2 = line 7 (words 19-21).
+        return json.dumps(
+            {
+                "edges": [
+                    {"region": 2, "first_word_id": 20, "last_word_id": 21},
+                    {"region": 1, "first_word_id": 8, "last_word_id": 9},
+                ]
+            }
+        )
+
+    def test_two_ads_use_three_calls_with_verify_on(self) -> None:
+        fake = FakeGeminiClient([_two_ad_detect(), _accept_both(), self._edges_reply()])
+        cfg = _make_config(self.root, verification_pass=True)
+        detector = AdDetector(config=cfg, client=fake)
+        regions = detector.detect_ads(_three_ad_segments())
+        self.assertEqual(
+            [c["call_name"] for c in fake.calls], ["detect", "verify", "edges"]
+        )
+        self.assertEqual(len(regions), 2)
+        # Replies are matched by region number, not by order.
+        # Words 8-9 are 22.0-29.0 s; words 20-21 are 62.0-69.0 s.
+        self.assertAlmostEqual(regions[0].start, 22.0)
+        self.assertAlmostEqual(regions[0].end, 29.0)
+        self.assertAlmostEqual(regions[1].start, 62.0)
+        self.assertAlmostEqual(regions[1].end, 69.0)
+        summary = detector.gemini_call_summary()
+        self.assertEqual(summary["calls"], 3)
+        self.assertEqual(summary["by_call"], {"detect": 1, "verify": 1, "edges": 1})
+
+    def test_summary_is_written_to_the_run_log(self) -> None:
+        from podclean.runlog import RunLog
+
+        run_log = RunLog.create(self.root / "runs", "t")
+        fake = FakeGeminiClient([_two_ad_detect(), _accept_both(), self._edges_reply()])
+        cfg = _make_config(self.root, verification_pass=True)
+        AdDetector(config=cfg, client=fake, run_log=run_log).detect_ads(
+            _three_ad_segments()
+        )
+        self.assertEqual(run_log.meta["gemini_calls"], 3)
+        self.assertEqual(run_log.meta["gemini_requests"], 3)
+        self.assertEqual(
+            run_log.meta["gemini_calls_by_name"],
+            {"detect": 1, "verify": 1, "edges": 1},
+        )
+
+    def test_no_ads_is_a_single_call(self) -> None:
+        fake = FakeGeminiClient([json.dumps({"ads": []})])
+        detector = AdDetector(
+            config=_make_config(self.root, verification_pass=True), client=fake
+        )
+        self.assertEqual(detector.detect_ads(_three_ad_segments()), [])
+        self.assertEqual(len(fake.calls), 1)
+
+    def test_all_rejected_skips_the_edge_call(self) -> None:
+        reject = json.dumps(
+            {
+                "reviews": [
+                    {"first_id": 3, "last_id": 3, "action": "reject"},
+                    {"first_id": 7, "last_id": 7, "action": "reject"},
+                ]
+            }
+        )
+        fake = FakeGeminiClient([_two_ad_detect(), reject])
+        detector = AdDetector(
+            config=_make_config(self.root, verification_pass=True), client=fake
+        )
+        self.assertEqual(detector.detect_ads(_three_ad_segments()), [])
+        self.assertEqual(len(fake.calls), 2)
+
+    def test_one_bad_entry_only_affects_its_own_region(self) -> None:
+        reply = json.dumps(
+            {
+                "edges": [
+                    {"region": 1, "first_word_id": 8, "last_word_id": 9},
+                    # Word 8 belongs to region 1's list, not region 2's.
+                    {"region": 2, "first_word_id": 8, "last_word_id": 21},
+                ]
+            }
+        )
+        fake = FakeGeminiClient([_two_ad_detect(), _accept_both(), reply])
+        detector = AdDetector(
+            config=_make_config(self.root, verification_pass=True), client=fake
+        )
+        regions = detector.detect_ads(_three_ad_segments())
+        self.assertAlmostEqual(regions[0].start, 22.0)
+        # Region 2 keeps its line bounds (first and last word of line 7).
+        self.assertAlmostEqual(regions[1].start, 60.5)
+        self.assertAlmostEqual(regions[1].end, 69.0)
+
+    def test_unparseable_batch_reply_keeps_line_bounds(self) -> None:
+        fake = FakeGeminiClient([_two_ad_detect(), _accept_both(), "not json"])
+        detector = AdDetector(
+            config=_make_config(self.root, verification_pass=True), client=fake
+        )
+        regions = detector.detect_ads(_three_ad_segments())
+        self.assertEqual(len(regions), 2)
+        self.assertAlmostEqual(regions[0].start, 20.5)
+        self.assertAlmostEqual(regions[0].end, 29.0)
+
+    def test_per_region_mode_keeps_the_old_one_call_per_ad_path(self) -> None:
+        fake = FakeGeminiClient(
+            [
+                _two_ad_detect(),
+                _accept_both(),
+                json.dumps({"first_word_id": 8, "last_word_id": 9}),
+                json.dumps({"first_word_id": 20, "last_word_id": 21}),
+            ]
+        )
+        cfg = _make_config(
+            self.root, verification_pass=True, edge_refine_mode="per-region"
+        )
+        detector = AdDetector(config=cfg, client=fake)
+        regions = detector.detect_ads(_three_ad_segments())
+        self.assertEqual(
+            [c["call_name"] for c in fake.calls],
+            ["detect", "verify", "edge-1", "edge-2"],
+        )
+        self.assertAlmostEqual(regions[1].start, 62.0)
+        self.assertEqual(detector.gemini_call_summary()["calls"], 4)
+
+    def test_batch_and_per_region_give_the_same_regions(self) -> None:
+        batch = AdDetector(
+            config=_make_config(self.root, verification_pass=True),
+            client=FakeGeminiClient(
+                [_two_ad_detect(), _accept_both(), self._edges_reply()]
+            ),
+        ).detect_ads(_three_ad_segments())
+        legacy = AdDetector(
+            config=_make_config(
+                self.root, verification_pass=True, edge_refine_mode="per-region"
+            ),
+            client=FakeGeminiClient(
+                [
+                    _two_ad_detect(),
+                    _accept_both(),
+                    json.dumps({"first_word_id": 8, "last_word_id": 9}),
+                    json.dumps({"first_word_id": 20, "last_word_id": 21}),
+                ]
+            ),
+        ).detect_ads(_three_ad_segments())
+        self.assertEqual([r.to_dict() for r in batch], [r.to_dict() for r in legacy])
 
 
 class TokenEstimateTest(TestCase):
