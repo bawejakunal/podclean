@@ -185,7 +185,7 @@ podclean file episode.mp3 --llm-model gemini-3.8-flash --llm-thinking-level high
 |--------|-------------|---------|
 | `--model` | Whisper model id for the **active** backend (HF repo on MLX; size/name on faster-whisper) | backend default |
 | `--llm-model` | Gemini model id for detection and verify (or `LLM_MODEL`) | `gemini-4-hydrogen` |
-| `--llm-fallback-model` | Gemini model to try after 429/503 retries | `gemini-3.8-flash` |
+| `--llm-fallback-model` | Gemini model to try after retries (429/503, timeout, disconnect) | `gemini-3.8-flash` |
 | `--llm-thinking-level` | Thinking level. Hydrogen accepts `low`, `medium`, `high`, `xhigh` | `medium` |
 | `--llm-temperature` | Sampling temperature (Gemini 2.5; omitted by default on Gemini 3 and 4) | unset |
 | `--output` | Output file path | `./output/<name>_clean.mp3` |
@@ -201,9 +201,10 @@ See [Configuration](#configuration) above for where these files are read from (`
 |----------|-------------|---------|
 | `GEMINI_API_KEY` | Google Gemini API key | *(required)* |
 | `LLM_MODEL` | Gemini model id for detection and verify | `gemini-4-hydrogen` |
-| `LLM_RETRY_WAITS` | Seconds to wait before each retry of a 429/503 on a model, then fall back. `0` means no retries | `15,30,60` |
+| `LLM_RETRY_WAITS` | Seconds to wait before each retry of a 429/503, timeout, or dropped connection on a model, then fall back. `0` means no retries | `15,30,60` |
+| `LLM_TIMEOUT_SECONDS` | Per-request HTTP timeout for Gemini. `0` disables (SDK waits forever) | `600` |
 | `EDGE_REFINE_MODE` | `batch` (one call for all ads) or `per-region` (older, one call per ad) | `batch` |
-| `LLM_FALLBACK_MODEL` | Fallback model after 429/503 retries | `gemini-3.8-flash` |
+| `LLM_FALLBACK_MODEL` | Fallback model after retries (429/503, timeout, disconnect) | `gemini-3.8-flash` |
 | `LLM_THINKING_LEVEL` | Thinking level (`medium` on the default model) | `medium` |
 | `LLM_TEMPERATURE` | Sampling temperature (optional; omitted on Gemini 3 and 4 unless set) | unset |
 | `DETECT_CHUNK_THRESHOLD_MINUTES` | Detect sends the whole transcript until the episode is longer than this. `0` restores always-chunking | `180` |
@@ -232,7 +233,7 @@ Switching backends also switches the model and device defaults, so a machine con
 
 The default detection and verify model is **Gemini 4 Hydrogen** (`gemini-4-hydrogen`). Google recommends it for new projects. Checked on 3 Dec 2026 against [Google's models page](https://ai.google.dev/gemini-api/docs/models) and the [Hydrogen model page](https://ai.google.dev/gemini-api/docs/models/gemini-4-hydrogen). It is a stable id, not a preview and not a `*-latest` alias. Gemini 4 has no Flash model.
 
-The fallback after 429/503 retries is `gemini-3.8-flash`, the newest stable Flash that is still served as itself. Daily-quota 429s (free tier is 20 requests/day per model) skip further retries on that model and move to the fallback immediately, or fail with a clear error if both models are exhausted. Brief per-minute 429s still retry with backoff. PodClean sends JSON schema output and `thinking_level` (default `medium`, which Hydrogen accepts; `xhigh` is also valid there) and omits temperature unless you set `LLM_TEMPERATURE`. Hydrogen's own default thinking level is `high`; PodClean still sends `medium` unless you override it. `minimal` is not valid on Hydrogen or on 3.8 Flash; PodClean moves it to `low`. On the 3.8 fallback, `xhigh` is moved to `high`.
+The fallback after retries is `gemini-3.8-flash`, the newest stable Flash that is still served as itself. 429/503, request timeouts, and dropped connections (`RemoteProtocolError`, read/connect timeouts) use `LLM_RETRY_WAITS` then the fallback. Daily-quota 429s (free tier is 20 requests/day per model) skip further retries on that model and move to the fallback immediately, or fail with a clear error if both models are exhausted. Brief per-minute 429s still retry with backoff. Each Gemini HTTP request times out after `LLM_TIMEOUT_SECONDS` (default 600, ten minutes). PodClean sends JSON schema output and `thinking_level` (default `medium`, which Hydrogen accepts; `xhigh` is also valid there) and omits temperature unless you set `LLM_TEMPERATURE`. Hydrogen's own default thinking level is `high`; PodClean still sends `medium` unless you override it. `minimal` is not valid on Hydrogen or on 3.8 Flash; PodClean moves it to `low`. On the 3.8 fallback, `xhigh` is moved to `high`.
 
 `gemini-2.5-flash` auto-routes to `gemini-3.5-flash-lite`. `gemini-3.5-flash` auto-routes to `gemini-3.6-flash`. `gemini-3.7-flash` auto-routes to `gemini-3.8-flash`. Do not pin those routed ids.
 

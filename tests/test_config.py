@@ -18,7 +18,11 @@ from podclean.config import (
     is_source_checkout,
     load_dotenv_files,
 )
-from podclean.gemini import DEFAULT_LLM_FALLBACK_MODEL, DEFAULT_LLM_MODEL
+from podclean.gemini import (
+    DEFAULT_LLM_FALLBACK_MODEL,
+    DEFAULT_LLM_MODEL,
+    DEFAULT_LLM_TIMEOUT_SECONDS,
+)
 
 
 def _write(path: Path, text: str) -> Path:
@@ -176,6 +180,7 @@ class LlmConfigTest(TestCase):
             "CHUNK_DURATION_MINUTES",
             "CHUNK_OVERLAP_MINUTES",
             "LLM_RETRY_WAITS",
+            "LLM_TIMEOUT_SECONDS",
             "EDGE_REFINE_MODE",
         )
         self._saved = {key: os.environ[key] for key in self._keys if key in os.environ}
@@ -213,6 +218,8 @@ class LlmConfigTest(TestCase):
         self.assertEqual(DEFAULT_CHUNK_DURATION_MINUTES, 15)
         self.assertEqual(cfg.chunk_overlap_minutes, DEFAULT_CHUNK_OVERLAP_MINUTES)
         self.assertEqual(DEFAULT_CHUNK_OVERLAP_MINUTES, 1)
+        self.assertEqual(cfg.llm_timeout_seconds, DEFAULT_LLM_TIMEOUT_SECONDS)
+        self.assertEqual(DEFAULT_LLM_TIMEOUT_SECONDS, 600.0)
 
     def test_env_overrides_model_and_thinking(self) -> None:
         os.environ["LLM_MODEL"] = "gemini-3.8-flash"
@@ -255,6 +262,27 @@ class LlmConfigTest(TestCase):
         errors = Config(gemini_api_key="k").validate()
         self.assertTrue(any("LLM_RETRY_WAITS" in e for e in errors))
         self.assertTrue(any("EDGE_REFINE_MODE" in e for e in errors))
+
+    def test_timeout_seconds_from_env(self) -> None:
+        os.environ["LLM_TIMEOUT_SECONDS"] = "120"
+        cfg = Config(gemini_api_key="k")
+        self.assertEqual(cfg.llm_timeout_seconds, 120.0)
+        self.assertEqual(cfg.validate(), [])
+
+    def test_invalid_timeout_seconds_fail_validate(self) -> None:
+        os.environ["LLM_TIMEOUT_SECONDS"] = "forever"
+        errors = Config(gemini_api_key="k").validate()
+        self.assertTrue(any("LLM_TIMEOUT_SECONDS" in e for e in errors))
+        os.environ.pop("LLM_TIMEOUT_SECONDS", None)
+        cfg = Config(gemini_api_key="k", llm_timeout_seconds=-1)
+        self.assertTrue(any("LLM_TIMEOUT_SECONDS" in e for e in cfg.validate()))
+        for value in ("inf", "nan", "-inf"):
+            os.environ["LLM_TIMEOUT_SECONDS"] = value
+            errors = Config(gemini_api_key="k").validate()
+            self.assertTrue(
+                any("LLM_TIMEOUT_SECONDS" in e for e in errors),
+                msg=f"expected invalid timeout for {value!r}, got {errors}",
+            )
 
     def test_invalid_temperature_is_reported_by_validate(self) -> None:
         os.environ["LLM_TEMPERATURE"] = "medium"

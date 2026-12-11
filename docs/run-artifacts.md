@@ -59,7 +59,8 @@ Invalid regions (`start >= end`, out of range, NaN) are dropped with a warning a
 | Variable / flag | Default | Purpose |
 |-----------------|---------|---------|
 | `LLM_MODEL` / `--llm-model` | `gemini-4-hydrogen` | Detection and verify model |
-| `LLM_FALLBACK_MODEL` / `--llm-fallback-model` | `gemini-3.8-flash` | Used after 429/503 retries |
+| `LLM_FALLBACK_MODEL` / `--llm-fallback-model` | `gemini-3.8-flash` | Used after 429/503, timeout, or disconnect retries |
+| `LLM_TIMEOUT_SECONDS` | `600` | Per-request HTTP timeout for Gemini (`0` disables) |
 | `LLM_THINKING_LEVEL` / `--llm-thinking-level` | `medium` | Valid on Hydrogen (`low`/`medium`/`high`/`xhigh`) and on 3.8 Flash (`low`/`medium`/`high`) |
 | `LLM_TEMPERATURE` / `--llm-temperature` | unset | Omitted on Gemini 3 and 4 (including Hydrogen) unless you set it; sent on Gemini 2.5 |
 | `DETECT_CHUNK_THRESHOLD_MINUTES` | `180` | Detect stays one call until the episode is longer than this (`0` = always chunk) |
