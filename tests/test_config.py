@@ -276,6 +276,13 @@ class LlmConfigTest(TestCase):
         os.environ.pop("LLM_TIMEOUT_SECONDS", None)
         cfg = Config(gemini_api_key="k", llm_timeout_seconds=-1)
         self.assertTrue(any("LLM_TIMEOUT_SECONDS" in e for e in cfg.validate()))
+        for value in ("inf", "nan", "-inf"):
+            os.environ["LLM_TIMEOUT_SECONDS"] = value
+            errors = Config(gemini_api_key="k").validate()
+            self.assertTrue(
+                any("LLM_TIMEOUT_SECONDS" in e for e in errors),
+                msg=f"expected invalid timeout for {value!r}, got {errors}",
+            )
 
     def test_invalid_temperature_is_reported_by_validate(self) -> None:
         os.environ["LLM_TEMPERATURE"] = "medium"

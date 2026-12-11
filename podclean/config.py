@@ -301,8 +301,9 @@ class Config:
                 f"Invalid LLM_TIMEOUT_SECONDS={self._llm_timeout_error!r}. "
                 "Use a number of seconds (0 disables the timeout)."
             )
-        if self.llm_timeout_seconds < 0:
-            errors.append("LLM_TIMEOUT_SECONDS must be >= 0.")
+        timeout = self.llm_timeout_seconds
+        if timeout != timeout or timeout == float("inf") or timeout < 0:
+            errors.append("LLM_TIMEOUT_SECONDS must be a finite number >= 0.")
         if self.edge_refine_mode not in ("batch", "per-region"):
             errors.append(
                 f"Invalid EDGE_REFINE_MODE={self.edge_refine_mode!r}. "
