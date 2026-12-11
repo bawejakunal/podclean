@@ -9,6 +9,7 @@ from unittest import TestCase
 from podclean.gemini import (
     DEFAULT_LLM_FALLBACK_MODEL,
     DEFAULT_LLM_MODEL,
+    DEFAULT_LLM_TIMEOUT_SECONDS,
     DEFAULT_RETRY_WAITS,
     DETECTION_RESPONSE_SCHEMA,
     EDGE_BATCH_RESPONSE_SCHEMA,
@@ -17,7 +18,10 @@ from podclean.gemini import (
     GeminiQuotaExceeded,
     GeminiResult,
     _error_code,
+    client_http_options,
     is_daily_quota_error,
+    is_retryable_error,
+    is_retryable_transport_error,
     parse_retry_waits,
     plan_generation,
     sampling_params_supported,
@@ -102,6 +106,14 @@ class PlanGenerationTest(TestCase):
         self.assertIn("last_id", props)
         self.assertNotIn("start", props)
         self.assertNotIn("end", props)
+
+
+class RemoteProtocolError(Exception):
+    """Stand-in for httpx2 / httpcore2 RemoteProtocolError."""
+
+
+class ReadTimeout(Exception):
+    """Stand-in for httpx ReadTimeout / TimeoutException subclasses."""
 
 
 class _FakeAPIError(Exception):
@@ -393,3 +405,113 @@ class DailyQuotaDetectionTest(TestCase):
     def test_string_status_resource_exhausted_maps_to_429(self) -> None:
         exc = _FakeAPIError("RESOURCE_EXHAUSTED", "busy", status="RESOURCE_EXHAUSTED")
         self.assertEqual(_error_code(exc), 429)
+
+
+class TimeoutClientTest(TestCase):
+    def test_default_timeout_is_ten_minutes(self) -> None:
+        self.assertEqual(DEFAULT_LLM_TIMEOUT_SECONDS, 600.0)
+        self.assertEqual(client_http_options(600.0), {"timeout": 600_000})
+        self.assertIsNone(client_http_options(0))
+
+    def test_timeout_is_passed_to_the_sdk_client(self) -> None:
+        with mock.patch("podclean.gemini.genai") as genai_mod:
+            genai_mod.Client.return_value = SimpleNamespace(
+                models=_FakeModels([])
+            )
+            client = GeminiClient("secret-key", timeout_seconds=90)
+        genai_mod.Client.assert_called_once_with(
+            api_key="secret-key",
+            http_options={"timeout": 90_000},
+        )
+        self.assertEqual(client.timeout_seconds, 90)
+
+    def test_zero_timeout_omits_http_options(self) -> None:
+        with mock.patch("podclean.gemini.genai") as genai_mod:
+            genai_mod.Client.return_value = SimpleNamespace(
+                models=_FakeModels([])
+            )
+            GeminiClient("secret-key", timeout_seconds=0)
+        genai_mod.Client.assert_called_once_with(api_key="secret-key")
+
+
+class TransportRetryTest(TestCase):
+    def _client(self, script, **kwargs) -> tuple[GeminiClient, SimpleNamespace]:
+        inner = SimpleNamespace(models=_FakeModels(script))
+        client = GeminiClient(
+            "key",
+            model="gemini-4-hydrogen",
+            fallback_model="gemini-3.8-flash",
+            inner=inner,
+            **kwargs,
+        )
+        return client, inner
+
+    def test_disconnect_is_retryable(self) -> None:
+        exc = RemoteProtocolError("Server disconnected without sending a response")
+        self.assertTrue(is_retryable_transport_error(exc))
+        self.assertTrue(is_retryable_error(exc))
+        wrapped = RuntimeError("request failed")
+        wrapped.__cause__ = exc
+        self.assertTrue(is_retryable_transport_error(wrapped))
+        self.assertTrue(is_retryable_error(ReadTimeout("The read operation timed out")))
+        self.assertFalse(is_retryable_error(_FakeAPIError(400, "bad request")))
+
+    def test_disconnect_retries_then_succeeds(self) -> None:
+        script = [
+            RemoteProtocolError("Server disconnected without sending a response"),
+            _ok(),
+        ]
+        client, inner = self._client(script, retry_waits=(0,))
+        with mock.patch("podclean.gemini.time.sleep") as sleep:
+            result = client.generate("p", call_name="detect")
+        sleep.assert_called_once_with(0.0)
+        self.assertFalse(result.used_fallback)
+        self.assertEqual(len(inner.models.calls), 2)
+        self.assertEqual(inner.models.calls[-1]["model"], "gemini-4-hydrogen")
+        stats = client.usage_stats()
+        self.assertEqual(stats["requests"], 2)
+        self.assertEqual(stats["failed_requests"], 1)
+        self.assertEqual(stats["fallback_requests"], 0)
+        self.assertEqual(stats["by_call"], {"detect": 2})
+
+    def test_repeated_disconnects_fall_back(self) -> None:
+        disconnect = RemoteProtocolError(
+            "Server disconnected without sending a response"
+        )
+        script = [disconnect] * 4 + [_ok()]
+        client, inner = self._client(script)
+        with mock.patch("podclean.gemini.time.sleep") as sleep:
+            result = client.generate("p", call_name="detect")
+        self.assertEqual(
+            [c.args[0] for c in sleep.call_args_list], [15.0, 30.0, 60.0]
+        )
+        self.assertTrue(result.used_fallback)
+        self.assertEqual(result.model, "gemini-3.8-flash")
+        models = [c["model"] for c in inner.models.calls]
+        self.assertEqual(models, ["gemini-4-hydrogen"] * 4 + ["gemini-3.8-flash"])
+        stats = client.usage_stats()
+        self.assertEqual(stats["requests"], 5)
+        self.assertEqual(stats["failed_requests"], 4)
+        self.assertEqual(stats["fallback_requests"], 1)
+
+    def test_read_timeout_retries_like_503(self) -> None:
+        script = [ReadTimeout("The read operation timed out")] * 4 + [_ok()]
+        client, inner = self._client(script)
+        with mock.patch("podclean.gemini.time.sleep") as sleep:
+            result = client.generate("p", call_name="detect")
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [15.0, 30.0, 60.0])
+        self.assertTrue(result.used_fallback)
+        models = [c["model"] for c in inner.models.calls]
+        self.assertEqual(models, ["gemini-4-hydrogen"] * 4 + ["gemini-3.8-flash"])
+
+    def test_daily_quota_still_skips_retries(self) -> None:
+        daily = _FakeAPIError(
+            429,
+            "RESOURCE_EXHAUSTED: GenerateRequestsPerDayPerProjectPerModel",
+        )
+        client, inner = self._client([daily, _ok()], retry_waits=(15.0, 30.0))
+        with mock.patch("podclean.gemini.time.sleep") as sleep:
+            result = client.generate("p", call_name="detect")
+        sleep.assert_not_called()
+        self.assertTrue(result.used_fallback)
+        self.assertEqual(len(inner.models.calls), 2)

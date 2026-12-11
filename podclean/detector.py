@@ -307,6 +307,7 @@ class AdDetector:
                 temperature=self._cfg.llm_temperature,
                 thinking_level=self._cfg.llm_thinking_level,
                 retry_waits=self._cfg.llm_retry_waits,
+                timeout_seconds=self._cfg.llm_timeout_seconds,
                 run_log=run_log,
             )
         self._run_log = run_log

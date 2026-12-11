@@ -426,7 +426,7 @@ def cli() -> None:
     "--llm-fallback-model",
     type=str,
     default=None,
-    help="Gemini model after 429/503 retries (or LLM_FALLBACK_MODEL). Default: gemini-3.8-flash.",
+    help="Gemini model after retries (429/503, timeout, disconnect; or LLM_FALLBACK_MODEL). Default: gemini-3.8-flash.",
 )
 @click.option(
     "--llm-temperature",
@@ -563,7 +563,7 @@ def file(
     "--llm-fallback-model",
     type=str,
     default=None,
-    help="Gemini model after 429/503 retries (or LLM_FALLBACK_MODEL). Default: gemini-3.8-flash.",
+    help="Gemini model after retries (429/503, timeout, disconnect; or LLM_FALLBACK_MODEL). Default: gemini-3.8-flash.",
 )
 @click.option(
     "--llm-temperature",

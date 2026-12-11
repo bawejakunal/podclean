@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -44,10 +45,52 @@ _SUPPORTED_THINKING: dict[str, frozenset[str]] = {
 
 RETRYABLE_CODES = {429, 503}
 
-# Seconds to wait before each retry on one model (429 rate limit or 503).
-# Three waits means up to four attempts on a model before falling back.
-# Override with LLM_RETRY_WAITS="15,30,60".
+# Seconds to wait before each retry on one model (429 rate limit, 503,
+# timeout, or a dropped connection). Three waits means up to four attempts
+# on a model before falling back. Override with LLM_RETRY_WAITS="15,30,60".
 DEFAULT_RETRY_WAITS: tuple[float, ...] = (15.0, 30.0, 60.0)
+
+# Per-request HTTP timeout for google-genai. The SDK's HttpOptions.timeout
+# is milliseconds; 0/None on Client means wait forever. A long detect call
+# with high thinking on a ~hour episode can take a few minutes; 10 minutes
+# is generous without hanging until the process is killed.
+# Override with LLM_TIMEOUT_SECONDS. 0 disables the timeout.
+DEFAULT_LLM_TIMEOUT_SECONDS = 600.0
+
+# Transport / protocol failures that should retry like a 503. Matched by
+# class name (and MRO) so we do not import httpx / httpx2 / httpcore2 —
+# google-genai 3.7+ uses httpx2 by default.
+_RETRYABLE_TRANSPORT_NAMES = frozenset(
+    {
+        "TimeoutException",
+        "TimeoutError",
+        "ReadTimeout",
+        "ConnectTimeout",
+        "WriteTimeout",
+        "PoolTimeout",
+        "RemoteProtocolError",
+        "LocalProtocolError",
+        "ProtocolError",
+        "ConnectError",
+        "ReadError",
+        "WriteError",
+        "NetworkError",
+        "ConnectionError",
+        "ConnectionResetError",
+        "ConnectionAbortedError",
+        "BrokenPipeError",
+        "ServerDisconnectedError",
+    }
+)
+_RETRYABLE_TRANSPORT_MESSAGE_RE = re.compile(
+    r"server disconnected(?: without sending a response)?|"
+    r"connection reset by peer|"
+    r"connection aborted|"
+    r"broken pipe|"
+    r"read timeout|connect timeout|write timeout|"
+    r"timed out",
+    re.IGNORECASE,
+)
 
 
 def parse_retry_waits(value: str) -> tuple[float, ...]:
@@ -70,6 +113,18 @@ def parse_retry_waits(value: str) -> tuple[float, ...]:
             raise ValueError(f"invalid wait {part!r}")
         waits.append(seconds)
     return tuple(waits)
+
+
+def client_http_options(timeout_seconds: float) -> dict[str, int] | None:
+    """Build google-genai ``http_options``. Timeout is milliseconds.
+
+    ``timeout_seconds <= 0`` omits the timeout so the SDK waits forever
+    (the previous default).
+    """
+    if timeout_seconds <= 0:
+        return None
+    return {"timeout": int(round(timeout_seconds * 1000))}
+
 
 # Free-tier daily caps are per model. Retrying a 429 that is a daily quota
 # error burns extra requests (and minutes) without recovering. Rate-limit
@@ -390,6 +445,53 @@ def _error_code(exc: BaseException) -> int | None:
     return None
 
 
+def _exception_chain(exc: BaseException) -> Iterator[BaseException]:
+    """Yield *exc* and its ``__cause__`` / ``__context__`` chain."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        yield current
+        current = current.__cause__ or current.__context__
+
+
+def is_retryable_transport_error(exc: BaseException) -> bool:
+    """True for timeouts, disconnects, and similar HTTP transport failures."""
+    for item in _exception_chain(exc):
+        for cls in type(item).__mro__:
+            if cls.__name__ in _RETRYABLE_TRANSPORT_NAMES:
+                return True
+        if _RETRYABLE_TRANSPORT_MESSAGE_RE.search(str(item)):
+            return True
+    return False
+
+
+def is_retryable_error(exc: BaseException) -> bool:
+    """True when the error should retry then fall back (like 429/503)."""
+    code = _error_code(exc)
+    if code in RETRYABLE_CODES:
+        return True
+    return is_retryable_transport_error(exc)
+
+
+def _error_label(exc: BaseException, code: int | None) -> str:
+    """Short label for retry / fallback log lines."""
+    if code is not None:
+        return str(code)
+    for item in _exception_chain(exc):
+        name = type(item).__name__
+        lowered = name.lower()
+        if "timeout" in lowered:
+            return "timeout"
+        if name in {"RemoteProtocolError", "ServerDisconnectedError"}:
+            return "disconnect"
+        if name in _RETRYABLE_TRANSPORT_NAMES:
+            return name
+    if is_retryable_transport_error(exc):
+        return "transport error"
+    return type(exc).__name__
+
+
 def _flatten_error(exc: BaseException) -> str:
     """Concatenate message, status, and nested details for quota matching."""
     parts: list[str] = [str(exc)]
@@ -517,6 +619,7 @@ class GeminiClient:
         max_retries: int | None = None,
         retry_base_seconds: float | None = None,
         retry_waits: tuple[float, ...] | list[float] | None = None,
+        timeout_seconds: float | None = None,
         run_log: RunLog | None = None,
         inner: Any | None = None,
     ) -> None:
@@ -526,6 +629,11 @@ class GeminiClient:
             self.fallback_model = None
         self.temperature = temperature
         self.thinking_level = thinking_level
+        self.timeout_seconds = (
+            DEFAULT_LLM_TIMEOUT_SECONDS
+            if timeout_seconds is None
+            else float(timeout_seconds)
+        )
         # ``retry_waits`` wins. The older linear form (``max_retries`` attempts,
         # ``retry_base_seconds`` * n) is kept for callers that still pass it.
         if retry_waits is not None:
@@ -552,7 +660,13 @@ class GeminiClient:
                     "google-genai is not installed. "
                     "Reinstall PodClean with: uv tool install ."
                 )
-            self._inner = genai.Client(api_key=api_key)
+            http_options = client_http_options(self.timeout_seconds)
+            if http_options is None:
+                self._inner = genai.Client(api_key=api_key)
+            else:
+                self._inner = genai.Client(
+                    api_key=api_key, http_options=http_options
+                )
 
     def generate(
         self,
@@ -562,11 +676,12 @@ class GeminiClient:
         call_name: str = "call",
         json_mode: bool = True,
     ) -> GeminiResult:
-        """Call Gemini, retrying 429/503, then falling back to a second model.
+        """Call Gemini, retrying 429/503 and transport failures, then falling back.
 
-        Daily-quota 429s skip remaining retries on that model (they cannot
-        recover until the cap resets) and move to the fallback, or fail
-        with :class:`GeminiQuotaExceeded`.
+        Timeouts, dropped connections, and similar transport errors use the
+        same wait sequence as a 503. Daily-quota 429s skip remaining retries
+        on that model (they cannot recover until the cap resets) and move to
+        the fallback, or fail with :class:`GeminiQuotaExceeded`.
         """
         models = [self.model]
         if self.fallback_model:
@@ -606,8 +721,13 @@ class GeminiClient:
                     self.failed_request_count += 1
                     last_error = exc
                     code = _error_code(exc)
-                    retryable = code in RETRYABLE_CODES
-                    daily_quota = retryable and is_daily_quota_error(exc)
+                    retryable = is_retryable_error(exc)
+                    # Daily quota is an HTTP 429/503 signature, not a
+                    # disconnect whose message happens to mention quota.
+                    daily_quota = (
+                        code in RETRYABLE_CODES and is_daily_quota_error(exc)
+                    )
+                    label = _error_label(exc, code)
                     if daily_quota:
                         quota_exhausted.append(model)
                         console.print(
@@ -619,7 +739,7 @@ class GeminiClient:
                     if retryable and attempt < attempts - 1:
                         wait = self.retry_waits[attempt]
                         console.print(
-                            f"[yellow]Gemini {code} on {model}. "
+                            f"[yellow]Gemini {label} on {model}. "
                             f"Waiting {wait:.0f}s before retry "
                             f"{attempt + 1}/{attempts}…[/]"
                         )
@@ -627,10 +747,17 @@ class GeminiClient:
                         continue
                     if retryable and model_index < len(models) - 1:
                         console.print(
-                            f"[yellow]Gemini {code} on {model} after retries.[/]"
+                            f"[yellow]Gemini {label} on {model} after retries.[/]"
                         )
                         break
-                    console.print(f"[bold red]Gemini API error:[/] {exc}")
+                    if retryable:
+                        tried = " then ".join(models[: model_index + 1])
+                        console.print(
+                            f"[bold red]Gemini {label} after retries on "
+                            f"{tried}:[/] {exc}"
+                        )
+                    else:
+                        console.print(f"[bold red]Gemini API error:[/] {exc}")
                     raise
             if daily_quota and model_index < len(models) - 1:
                 continue
